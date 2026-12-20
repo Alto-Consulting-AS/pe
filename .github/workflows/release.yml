@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Select new commits or stable tag
         env:
-          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 -B .github/release/test_publish.py
           python3 .github/release/publish.py plan

@@ -26,17 +26,13 @@ def plan():
     ref = os.environ["GITHUB_REF"]
     head = run("git", "rev-parse", "HEAD")
     if ref == "refs/heads/main":
-        before = os.getenv("BEFORE", "")
-        commits = [head]
-        if before and before != "0" * 40:
-            commits = run("git", "rev-list", "--topo-order", "--reverse",
-                          f"{before}..{head}").splitlines()
-            # Retry a missed previous tip after a failed or cancelled push.
-            if (run("git", "ls-tree", "--name-only", before, ".github/workflows/release.yml")
-                    and not run("git", "tag", "--list", "build-" + before)
-                    and subprocess.run(["git", "merge-base", "--is-ancestor", before, head]).returncode == 0):
-                commits.insert(0, before)
-        entries = [(sha, "build-" + sha) for sha in commits]
+        # Repair holes from interrupted pushes, including orphaned tags. Newest
+        # first so an old revision cannot block the current download.
+        published = releases()
+        commits = run("git", "rev-list", "--topo-order", f"--max-count={KEEP}", head).splitlines()
+        entries = [(sha, "build-" + sha) for sha in commits
+                   if "build-" + sha not in published and
+                   run("git", "ls-tree", "--name-only", sha, ".github/workflows/release.yml")]
     else:
         if not re.fullmatch(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+", ref):
             raise SystemExit("Expected a vX.Y.Z stable tag")
@@ -97,8 +93,13 @@ def publish():
                     a["name"] == "PE.dmg" for a in r["assets"]):
                 raise SystemExit(f"Check existing release {tag} before retrying")
             continue
+        if not stable:
+            if not run("git", "tag", "--list", tag):
+                api("git/refs", "-f", "ref=refs/tags/" + tag, "-f", "sha=" + sha)
+            if api("git/ref/tags/" + tag)["object"]["sha"] != sha:
+                raise SystemExit(f"Unexpected target for {tag}")
         flags = (["--verify-tag", "--generate-notes", "--title", "PE " + tag] if stable else
-                 ["--target", sha, "--prerelease", "--latest=false",
+                 ["--verify-tag", "--prerelease", "--latest=false",
                   "--title", "PE build " + sha[:12], "--notes", f"{MARK}\nBuilt from {sha}."])
         print(run("gh", "release", "create", tag, str(OUTPUT / tag / "PE.dmg"), *flags))
     if os.environ["GITHUB_REF"] != "refs/heads/main":
