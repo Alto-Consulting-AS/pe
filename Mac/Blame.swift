@@ -222,7 +222,7 @@ final class Blame: NSResponder {
       self?.dismiss()
       project?.revealCommit(run.hash)
     }
-    link.bg(.clear)
+    link.bg(srgbClear)
     link.attributedTitle = NSAttributedString(
       string: run.hash,
       attributes: [

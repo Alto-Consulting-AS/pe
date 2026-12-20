@@ -232,9 +232,9 @@ let dir = "build/Icon.iconset"
 try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 let specs: [(Int, Int, String)] = [
-  (16, 1, "icp4"),
+  (16, 1, "ic04"),
   (16, 2, "ic11"),
-  (32, 1, "icp5"),
+  (32, 1, "ic05"),
   (32, 2, "ic12"),
   (128, 1, "ic07"),
   (128, 2, "ic13"),
@@ -245,7 +245,7 @@ let specs: [(Int, Int, String)] = [
 ]
 
 var pngCache: [Int: Data] = [:]
-var icnsBody = Data()
+var pngByTag: [String: Data] = [:]
 for (n, scale, tag) in specs {
   let w = n * scale
   let png = pngCache[w] ?? {
@@ -254,16 +254,44 @@ for (n, scale, tag) in specs {
     return data
   }()
   try png.write(to: URL(fileURLWithPath: "\(dir)/icon_\(n)x\(n)\(scale == 2 ? "@2x" : "").png"))
-  icnsBody.append(contentsOf: tag.utf8)
-  var chunkSize = UInt32(8 + png.count).bigEndian
-  icnsBody.append(Data(bytes: &chunkSize, count: 4))
-  icnsBody.append(png)
+  if tag != "ic04" && tag != "ic05" { pngByTag[tag] = png }
 }
 
+// Let iconutil generate Apple-native ic04 (16x16 ARGB), ic05 (32x32 ARGB), and info metadata,
+// then splice our smaller level-9 RGBA PNGs into the PNG slots (ic11..ic10).
 let icnsPath = CommandLine.arguments.dropFirst().first ?? "build/Icon.icns"
 let icnsURL = URL(fileURLWithPath: icnsPath)
 try? FileManager.default.createDirectory(
   at: icnsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+let rawTmp = icnsURL.deletingLastPathComponent().appendingPathComponent(".iconutil-tmp-\(ProcessInfo.processInfo.processIdentifier).icns")
+defer { try? FileManager.default.removeItem(at: rawTmp) }
+let tool = Process()
+tool.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
+tool.arguments = ["-c", "icns", dir, "-o", rawTmp.path]
+try tool.run()
+tool.waitUntilExit()
+precondition(tool.terminationStatus == 0, "iconutil failed")
+
+let native = try Data(contentsOf: rawTmp)
+var icnsBody = Data()
+var pos = 8
+while pos + 8 <= native.count {
+  let tag = String(decoding: native[pos..<(pos + 4)], as: UTF8.self)
+  let size = native.subdata(in: (pos + 4)..<(pos + 8)).withUnsafeBytes {
+    Int(UInt32(bigEndian: $0.load(as: UInt32.self)))
+  }
+  guard size >= 8, pos + size <= native.count else { break }
+  if let compact = pngByTag[tag] {
+    icnsBody.append(contentsOf: tag.utf8)
+    var chunkSize = UInt32(8 + compact.count).bigEndian
+    icnsBody.append(Data(bytes: &chunkSize, count: 4))
+    icnsBody.append(compact)
+  } else {
+    icnsBody.append(native[pos..<(pos + size)])
+  }
+  pos += size
+}
+
 var icns = Data("icns".utf8)
 var totalSize = UInt32(8 + icnsBody.count).bigEndian
 icns.append(Data(bytes: &totalSize, count: 4))

@@ -6,7 +6,9 @@ extension Project {
     if !showTree || showChanges {
       showChanges = false
       showTree = true
+      changesPanel?.list.items = []
       layout()
+      scheduleReclaim()
     }
     let target = tree.items.firstIndex(where: { $0.str(0) == path }) ?? max(0, tree.index)
     win.makeFirstResponder(tree.table)

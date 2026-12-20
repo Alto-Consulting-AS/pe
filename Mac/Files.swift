@@ -370,6 +370,7 @@ extension Project {
     code.offset = 0
     code.markers = []
     code.undoManager?.removeAllActions()
+    code.undoManager?.levelsOfUndo = 100
     win.title = p.name + "   —   " + root.name
     win.isDocumentEdited = false
     if code.blame != nil { code.showBlame(false) }
@@ -407,6 +408,7 @@ extension Project {
     layout()
     info()
     win.makeFirstResponder(code)
+    scheduleReclaim()
   }
   func markers() {
     guard !repo.isEmpty, !path.isEmpty, !large, path.hasPrefix(repo + "/") else { return }
@@ -484,7 +486,10 @@ extension Project {
     if NSApp.modalWindow == nil && !closeRequested && dirty {
       DispatchQueue.main.async { [weak self] in
         if let s = self, !s.win.isKeyWindow && NSApp.modalWindow == nil { s.save() }
+        reclaimMemory()
       }
+    } else if !closeRequested {
+      DispatchQueue.main.async { reclaimMemory() }
     }
   }
   func windowShouldClose(_ sender: NSWindow) -> Bool { !committing && save() }
@@ -502,6 +507,7 @@ extension Project {
     cancelIndex()
     app.projects.removeAll { $0 === self }
     if !app.quitting { app.recordWindows() }
+    DispatchQueue.main.async { reclaimMemory() }
   }
   func onFileSystemChange() {
     if NSApp.modalWindow != nil || branchBusy || closeRequested { return }

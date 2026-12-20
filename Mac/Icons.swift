@@ -6,7 +6,7 @@ func drawAppIcon(_ name: String, pointSize: CGFloat, weight: NSFont.Weight, tint
   let side = max(12, ceil(pointSize * 1.25))
   let size = NSSize(width: side, height: side)
   let image = NSImage(size: size, flipped: false) { rect in
-    let color = tint ?? NSColor.white
+    let color = tint ?? srgbWhite
     color.setStroke()
     color.setFill()
     let s = rect.width
@@ -37,7 +37,7 @@ func drawAppIcon(_ name: String, pointSize: CGFloat, weight: NSFont.Weight, tint
       let font = uiFont(s * 0.56, .bold)
       let attrs: [NSAttributedString.Key: Any] = [
         .font: font,
-        .foregroundColor: filled ? NSColor.white : color,
+        .foregroundColor: filled ? srgbWhite : color,
       ]
       let str = letter as NSString
       let sz = str.size(withAttributes: attrs)

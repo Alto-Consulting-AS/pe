@@ -11,20 +11,44 @@ use std::{
     time::SystemTime,
 };
 
+const DECL_KINDS: [&str; 15] = [
+    "enum class",
+    "record class",
+    "record struct",
+    "class",
+    "struct",
+    "enum",
+    "interface",
+    "trait",
+    "record",
+    "object",
+    "protocol",
+    "actor",
+    "typealias",
+    "type",
+    "union",
+];
+
 #[derive(Debug)]
 struct Decl {
-    name: String,
-    lower: String,
-    kind: &'static str,
-    line: usize,
-    col: usize,
-    utf16_len: usize,
+    name: Box<str>,
+    line: u32,
+    col: u32,
+    utf16_len: u16,
+    kind: u8,
+}
+
+impl Decl {
+    #[inline]
+    fn kind_str(&self) -> &'static str {
+        DECL_KINDS[self.kind as usize]
+    }
 }
 
 struct Cached {
     modified: SystemTime,
     size: u64,
-    types: Arc<Vec<Decl>>,
+    types: Arc<[Decl]>,
 }
 
 #[derive(Default)]
@@ -108,7 +132,7 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
 }
 
 #[inline]
-fn match_decl_keyword(text: &str, i: usize) -> Option<(&'static str, usize)> {
+fn match_decl_keyword(text: &str, i: usize) -> Option<(u8, usize)> {
     let bytes = text.as_bytes();
     let mut end = i;
     while end < bytes.len() && bytes[end].is_ascii_lowercase() {
@@ -125,9 +149,9 @@ fn match_decl_keyword(text: &str, i: usize) -> Option<(&'static str, usize)> {
                 p += 1;
             }
             if p > end && bytes[p..].starts_with(b"class") && !next_is_word(text, p + 5) {
-                Some(("enum class", p + 5))
+                Some((0, p + 5))
             } else {
-                Some(("enum", end))
+                Some((5, end))
             }
         }
         b"record" => {
@@ -136,23 +160,23 @@ fn match_decl_keyword(text: &str, i: usize) -> Option<(&'static str, usize)> {
                 p += 1;
             }
             if p > end && bytes[p..].starts_with(b"class") && !next_is_word(text, p + 5) {
-                Some(("record class", p + 5))
+                Some((1, p + 5))
             } else if p > end && bytes[p..].starts_with(b"struct") && !next_is_word(text, p + 6) {
-                Some(("record struct", p + 6))
+                Some((2, p + 6))
             } else {
-                Some(("record", end))
+                Some((8, end))
             }
         }
-        b"class" => Some(("class", end)),
-        b"struct" => Some(("struct", end)),
-        b"interface" => Some(("interface", end)),
-        b"trait" => Some(("trait", end)),
-        b"object" => Some(("object", end)),
-        b"protocol" => Some(("protocol", end)),
-        b"actor" => Some(("actor", end)),
-        b"typealias" => Some(("typealias", end)),
-        b"type" => Some(("type", end)),
-        b"union" => Some(("union", end)),
+        b"class" => Some((3, end)),
+        b"struct" => Some((4, end)),
+        b"interface" => Some((6, end)),
+        b"trait" => Some((7, end)),
+        b"object" => Some((9, end)),
+        b"protocol" => Some((10, end)),
+        b"actor" => Some((11, end)),
+        b"typealias" => Some((12, end)),
+        b"type" => Some((13, end)),
+        b"union" => Some((14, end)),
         _ => None,
     }
 }
@@ -288,7 +312,7 @@ fn scan_declarations(text: &str, ext: &str) -> Vec<Decl> {
                                         | "return"
                                         | "const"
                                 )
-                                || (kind == "type"
+                                || (kind == 13
                                     && !matches!(
                                         ext,
                                         "ts" | "tsx" | "go" | "rs" | "js" | "jsx" | "py" | "scala"
@@ -305,12 +329,11 @@ fn scan_declarations(text: &str, ext: &str) -> Vec<Decl> {
                                 prev_col = col + id_utf16;
                                 last_pos = id_end;
                                 found.push(Decl {
-                                    name: ident.to_owned(),
-                                    lower: ident.to_lowercase(),
+                                    name: ident.into(),
+                                    line: line as u32,
+                                    col: col as u32,
+                                    utf16_len: id_utf16 as u16,
                                     kind,
-                                    line,
-                                    col,
-                                    utf16_len: id_utf16,
                                 });
                                 i = id_end;
                                 continue;
@@ -351,7 +374,7 @@ fn cache_insert(entries: Vec<(String, Cached)>) {
         if let Some(old) = cache.entries.remove(&name) {
             cache.total_decls = cache.total_decls.saturating_sub(old.types.len());
         }
-        if cache.entries.len() >= 8192 || cache.total_decls + n > 100_000 {
+        if cache.entries.len() >= 4096 || cache.total_decls + n > 65_536 {
             cache.entries.clear();
             cache.total_decls = 0;
         }
@@ -365,7 +388,7 @@ fn load_declarations(
     name: &str,
     ext: &str,
     pending_cache: &mut Vec<(String, Cached)>,
-) -> Option<Arc<Vec<Decl>>> {
+) -> Option<Arc<[Decl]>> {
     let meta = path.metadata().ok()?;
     let size = meta.len();
     if size > 8_388_608 {
@@ -386,7 +409,7 @@ fn load_declarations(
         return None;
     }
     let text = String::from_utf8(bytes).ok()?;
-    let types = Arc::new(scan_declarations(&text, ext));
+    let types: Arc<[Decl]> = scan_declarations(&text, ext).into();
     pending_cache.push((
         name.to_owned(),
         Cached {
@@ -400,6 +423,46 @@ fn load_declarations(
 
 type Hit = (u8, String, String, usize, usize, String, &'static str, usize);
 
+#[inline]
+fn ascii_rank(haystack: &[u8], needle: &[u8]) -> Option<u8> {
+    if haystack.len() == needle.len() && haystack.eq_ignore_ascii_case(needle) {
+        return Some(0);
+    }
+    if haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle) {
+        return Some(1);
+    }
+    if needle.is_empty() {
+        return Some(1);
+    }
+    if haystack.len() >= needle.len() {
+        let first = needle[0];
+        let limit = haystack.len() - needle.len();
+        for start in 0..=limit {
+            if haystack[start].to_ascii_lowercase() == first
+                && haystack[start..start + needle.len()].eq_ignore_ascii_case(needle)
+            {
+                return Some(2);
+            }
+        }
+    }
+    let mut hi = 0;
+    for &nb in needle {
+        let mut matched = false;
+        while hi < haystack.len() {
+            let hb = haystack[hi].to_ascii_lowercase();
+            hi += 1;
+            if hb == nb {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return None;
+        }
+    }
+    Some(3)
+}
+
 fn match_decls(
     types: &[Decl],
     name: &str,
@@ -408,30 +471,44 @@ fn match_decls(
     limited: &mut bool,
 ) {
     let query_ascii = query.is_ascii();
+    let qbytes = query.as_bytes();
     for ty in types {
-        let lower = ty.lower.as_str();
-        let rank = if lower == query {
-            0
-        } else if lower.starts_with(query) {
-            1
-        } else if lower.contains(query) {
-            2
-        } else if query_ascii && lower.is_ascii() {
-            let mut hb = lower.bytes();
-            if !query.bytes().all(|c| hb.any(|x| x == c)) {
+        let rank: u8;
+        let lower: String;
+        if query_ascii && ty.name.is_ascii() {
+            let Some(r) = ascii_rank(ty.name.as_bytes(), qbytes) else {
+                continue;
+            };
+            rank = r;
+            if best.len() >= 400
+                && let Some(worst) = best.last()
+                && rank > worst.0
+            {
+                *limited = true;
                 continue;
             }
-            3
+            lower = ty.name.to_ascii_lowercase();
         } else {
-            let mut chars = lower.chars();
-            if !query.chars().all(|c| chars.any(|x| x == c)) {
-                continue;
-            }
-            3
-        };
+            lower = ty.name.to_lowercase();
+            rank = if lower == query {
+                0
+            } else if lower.starts_with(query) {
+                1
+            } else if lower.contains(query) {
+                2
+            } else {
+                let mut chars = lower.chars();
+                if !query.chars().all(|c| chars.any(|x| x == c)) {
+                    continue;
+                }
+                3
+            };
+        }
+        let line = ty.line as usize;
+        let col = ty.col as usize;
         if best.len() >= 400
             && let Some(worst) = best.last()
-            && (rank, lower, name, ty.line, ty.col)
+            && (rank, lower.as_str(), name, line, col)
                 >= (worst.0, worst.1.as_str(), worst.2.as_str(), worst.3, worst.4)
         {
             *limited = true;
@@ -439,13 +516,13 @@ fn match_decls(
         }
         best.insert((
             rank,
-            ty.lower.clone(),
+            lower,
             name.to_owned(),
-            ty.line,
-            ty.col,
-            ty.name.clone(),
-            ty.kind,
-            ty.utf16_len,
+            line,
+            col,
+            ty.name.to_string(),
+            ty.kind_str(),
+            ty.utf16_len as usize,
         ));
         if best.len() > 400 {
             best.pop_last();
@@ -650,7 +727,7 @@ record struct PointRec {}
 type AliasOk = i32;
 "#;
         let decls = scan_declarations(src, "rs");
-        let pairs: Vec<(&str, &str)> = decls.iter().map(|d| (d.kind, d.name.as_str())).collect();
+        let pairs: Vec<(&str, &str)> = decls.iter().map(|d| (d.kind_str(), &*d.name)).collect();
         assert_eq!(
             pairs,
             vec![
@@ -664,7 +741,7 @@ type AliasOk = i32;
         // `type` should be excluded for non-type extensions like `.java`
         let java_decls = scan_declarations("type NotJava = int;\nclass RealJava {}", "java");
         assert_eq!(java_decls.len(), 1);
-        assert_eq!(java_decls[0].name, "RealJava");
+        assert_eq!(&*java_decls[0].name, "RealJava");
     }
 
     #[test]

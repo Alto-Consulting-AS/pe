@@ -1,8 +1,20 @@
 import Cocoa
 import Darwin.malloc
 
+private var reclaimWork: DispatchWorkItem?
 func reclaimMemory() {
+  reclaimWork?.cancel()
+  reclaimWork = nil
   malloc_zone_pressure_relief(nil, 0)
+}
+func scheduleReclaim(_ delay: TimeInterval = 2.0) {
+  reclaimWork?.cancel()
+  let item = DispatchWorkItem {
+    reclaimWork = nil
+    malloc_zone_pressure_relief(nil, 0)
+  }
+  reclaimWork = item
+  DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
 }
 
 func displayDateFormatter(withTime: Bool = false) -> DateFormatter {
@@ -25,6 +37,8 @@ let muted = C(0x929aa6)
 let accent = C(0x77aaff)
 let green = C(0x8acb93)
 let red = C(0xf28b84)
+let srgbWhite = C(0xffffff)
+let srgbClear = C(srgbRed: 0, green: 0, blue: 0, alpha: 0)
 extension C {
   convenience init(_ v: Int) {
     self.init(
@@ -103,6 +117,7 @@ func symbolImage(
 ) -> NSImage? {
   let key = SymbolKey(name: name, pointSize: pointSize, weight: weight.rawValue, tint: tint)
   if let cached = symbolCache[key] { return cached }
+  if symbolCache.count >= 128 { symbolCache.removeAll(keepingCapacity: true) }
   let result = drawAppIcon(name, pointSize: pointSize, weight: weight, tint: tint)
   symbolCache[key] = result
   return result

@@ -10,10 +10,10 @@ private let emptyAttrs: [NSAttributedString.Key: Any] = [:]
 ) -> Int
 final class Code: NSTextView, NSTextStorageDelegate {
   // All text rendering runs on the main thread. Each pass copies only typed triples.
-  private static var scratch = [UInt32](repeating: 0, count: 16000 * 3)
+  private static var scratch = [UInt32](repeating: 0, count: 8000 * 3)
   private static let lineNumberColor = C(0x747e8a)
   private static let currentLineColor = C(0x292d33)
-  private static let diffActiveLineColor = C.white.withAlphaComponent(0.075)
+  private static let diffActiveLineColor = srgbWhite.withAlphaComponent(0.075)
   private static let highlightFillColor = C(0x6387ac).withAlphaComponent(0.45)
   private static let diffCaretColor = C(0xe6e8ec)
   private var loadingText = false
@@ -85,7 +85,8 @@ final class Code: NSTextView, NSTextStorageDelegate {
       s.scrollerStyle = .overlay
       v.defaultParagraphStyle = v.diffParagraphStyle
     }
-    v.insertionPointColor = .white
+    v.insertionPointColor = srgbWhite
+    v.undoManager?.levelsOfUndo = 100
     v.isAutomaticQuoteSubstitutionEnabled = false
     v.isAutomaticDashSubstitutionEnabled = false
     v.isAutomaticTextReplacementEnabled = false
@@ -101,7 +102,7 @@ final class Code: NSTextView, NSTextStorageDelegate {
     v.textContainer?.containerSize = NSSize(width: 1e8, height: 1e9)
     v.textContainerInset = NSSize(width: v.gutter, height: 9)
     v.layoutManager?.allowsNonContiguousLayout = true
-    if v.inDiff || role == .preview { v.layoutManager?.backgroundLayoutEnabled = false }
+    v.layoutManager?.backgroundLayoutEnabled = false
     v.usesFindBar = true
     v.isIncrementalSearchingEnabled = true
     s.documentView = v
@@ -733,7 +734,7 @@ extension Code {
     let r = NSRange(location: start, length: end - start)
     folds = [r]
     textStorage?.addAttribute(.font, value: mono(0.01), range: r)
-    lm.addTemporaryAttribute(.foregroundColor, value: C.clear, forCharacterRange: r)
+    lm.setTemporaryAttributes([.foregroundColor: srgbClear], forCharacterRange: r)
     setSelectedRange(NSRange(location: b.location, length: 0))
     needsDisplay = true
   }

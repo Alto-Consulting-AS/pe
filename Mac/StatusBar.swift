@@ -134,7 +134,7 @@ extension Project {
     position.alignment = .right
     position.toolTip = "Line and column"
     encoding.toolTip = "File encoding"
-    git.bg(.clear)
+    git.bg(srgbClear)
     git.font = statusFace
     git.contentTintColor = statusInk
     git.imagePosition = .imageLeading

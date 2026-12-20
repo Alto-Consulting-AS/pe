@@ -110,7 +110,7 @@ final class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     changesButton.toolTip = "Local Changes  ⌃9"
     updateButton.image = symbolImage("arrow.down.circle", pointSize: 13)
     updateButton.imagePosition = .imageLeading
-    updateButton.contentTintColor = .white
+    updateButton.contentTintColor = srgbWhite
     updateButton.bg(C(0x285fae))
     updateButton.toolTip = "Download, verify and restart PE"
     tabs.documentView = tabView
@@ -489,6 +489,12 @@ final class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
   }
   func toggleTree() {
     showTree.toggle()
+    if !showTree {
+      changesPanel?.list.items = []
+      scheduleReclaim()
+    } else if showChanges {
+      changesPanel?.reload()
+    }
     layout()
     win.makeFirstResponder(showTree ? (showChanges ? changes.list.table : tree.table) : code)
   }
@@ -513,7 +519,22 @@ final class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
   func toggleGit() {
     showGit.toggle()
     layout()
-    if showGit { setMode(mode) } else { win.makeFirstResponder(code) }
+    if showGit {
+      setMode(mode)
+    } else {
+      gitToken += 1
+      if gitViewsLoaded {
+        call("ticket", ["ticket": logFilters.ticket, "gen": -1])
+        all = []
+        commit = ""
+        parent = ""
+        log.items = []
+        files.load([])
+        setCommitMessage("")
+      }
+      win.makeFirstResponder(code)
+      DispatchQueue.main.async { reclaimMemory() }
+    }
   }
   func fileHistory() {
     if !path.isEmpty {
@@ -590,8 +611,9 @@ final class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
       if changedFiles || changedHead || s.changesPanel?.hint.toolTip != nil {
         s.changesPanel?.hint.toolTip = nil
         s.rebuild()
-        s.changesPanel?.reload()
+        if s.showTree && s.showChanges { s.changesPanel?.reload() }
         s.layout()
+        scheduleReclaim()
       }
       if changedHead {
         if s.difference?.left == "HEAD" { s.difference?.refresh(true) }
@@ -605,6 +627,7 @@ final class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
   func focusChanges() {
     showChanges = true
     showTree = true
+    changes.reload()
     layout()
     win.makeFirstResponder(changes.list.table)
     refreshGit()

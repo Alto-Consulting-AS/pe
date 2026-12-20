@@ -130,7 +130,7 @@ extension Code {
 
 final class Connectors: NSView {
   private static let numberColor = C(0x818587)
-  private static let dividerColor = C.white.withAlphaComponent(0.07)
+  private static let dividerColor = srgbWhite.withAlphaComponent(0.07)
   private var cachedTextSize: CGFloat = -1
   private var normalAttrs: [NSAttributedString.Key: Any] = [:]
   private var currentAttrs: [NSAttributedString.Key: Any] = [:]
@@ -174,7 +174,7 @@ final class Connectors: NSView {
     cachedTextSize = textSize
     let font = mono(max(8, textSize - 2))
     normalAttrs = [.font: font, .foregroundColor: Self.numberColor]
-    currentAttrs = [.font: font, .foregroundColor: C.white]
+    currentAttrs = [.font: font, .foregroundColor: srgbWhite]
     let sz = ("0" as NSString).size(withAttributes: normalAttrs)
     digitWidth = sz.width
     digitHeight = sz.height

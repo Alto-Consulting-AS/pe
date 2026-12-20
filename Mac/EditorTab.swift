@@ -52,7 +52,7 @@ final class EditorTab: Button {
     close.run = { [weak project] in project?.closeTab(path) }
     close.toolTip = "Close " + path.name
     close.setAccessibilityLabel("Close " + path.name)
-    close.bg(.clear)
+    close.bg(srgbClear)
     close.image = symbolImage("xmark", pointSize: 10, weight: .medium)
     close.imagePosition = .imageOnly
     addSubview(close)
