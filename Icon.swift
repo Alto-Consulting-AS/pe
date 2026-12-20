@@ -61,106 +61,6 @@ func drawCleanGradient(
   cg.restoreGState()
 }
 
-struct RGBA: Hashable {
-  var r, g, b, a: UInt8
-}
-
-// Variance-minimizing (Wu/Otsu) palette quantizer in 4D alpha-weighted RGBA space
-func quantizeOtsu(_ items: [(RGBA, Int)], limit: Int) -> [RGBA] {
-  guard !items.isEmpty, limit > 0 else { return [] }
-  if items.count <= limit { return items.map(\.0) }
-
-  struct Bucket {
-    var items: [(RGBA, Int)]
-    var sse: Double
-    var splitChannel: Int
-  }
-
-  func makeBucket(_ arr: [(RGBA, Int)]) -> Bucket {
-    if arr.count <= 1 { return Bucket(items: arr, sse: 0, splitChannel: 0) }
-    var sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0, tot = 0.0
-    for (c, n) in arr {
-      let dn = Double(n)
-      sr += Double(c.r) * dn; sg += Double(c.g) * dn; sb += Double(c.b) * dn; sa += Double(c.a) * dn
-      tot += dn
-    }
-    let mr = sr / tot, mg = sg / tot, mb = sb / tot, ma = sa / tot
-    var vr = 0.0, vg = 0.0, vb = 0.0, va = 0.0
-    for (c, n) in arr {
-      let dn = Double(n)
-      let dr = Double(c.r) - mr, dg = Double(c.g) - mg, db = Double(c.b) - mb, da = Double(c.a) - ma
-      vr += dr * dr * dn; vg += dg * dg * dn; vb += db * db * dn; va += da * da * dn * 2.0
-    }
-    var ch = 0, bestV = vr
-    if vg > bestV { bestV = vg; ch = 1 }
-    if vb > bestV { bestV = vb; ch = 2 }
-    if va > bestV { ch = 3 }
-    return Bucket(items: arr, sse: vr + vg + vb + va, splitChannel: ch)
-  }
-
-  var buckets = [makeBucket(items)]
-  while buckets.count < limit {
-    var bestIdx = -1
-    var bestSSE = 0.0
-    for (i, b) in buckets.enumerated() where b.items.count > 1 && b.sse > bestSSE {
-      bestSSE = b.sse
-      bestIdx = i
-    }
-    if bestIdx < 0 { break }
-    let b = buckets.remove(at: bestIdx)
-    var sorted = b.items
-    let ch = b.splitChannel
-    sorted.sort {
-      switch ch {
-      case 0: return ($0.0.r, $0.0.g, $0.0.b, $0.0.a) < ($1.0.r, $1.0.g, $1.0.b, $1.0.a)
-      case 1: return ($0.0.g, $0.0.r, $0.0.b, $0.0.a) < ($1.0.g, $1.0.r, $1.0.b, $1.0.a)
-      case 2: return ($0.0.b, $0.0.r, $0.0.g, $0.0.a) < ($1.0.b, $1.0.r, $1.0.g, $1.0.a)
-      default: return ($0.0.a, $0.0.r, $0.0.g, $0.0.b) < ($1.0.a, $1.0.r, $1.0.g, $1.0.b)
-      }
-    }
-    var totW = 0.0, totR = 0.0, totG = 0.0, totB = 0.0, totA = 0.0
-    for (c, n) in sorted {
-      let w = Double(n)
-      totW += w; totR += Double(c.r) * w; totG += Double(c.g) * w
-      totB += Double(c.b) * w; totA += Double(c.a) * w
-    }
-    var lw = 0.0, lr = 0.0, lg = 0.0, lb = 0.0, la = 0.0
-    var bestSplit = 1
-    var bestScore = -1.0
-    for i in 0..<(sorted.count - 1) {
-      let (c, n) = sorted[i]
-      let w = Double(n)
-      lw += w; lr += Double(c.r) * w; lg += Double(c.g) * w
-      lb += Double(c.b) * w; la += Double(c.a) * w
-      let rw = totW - lw
-      if lw > 0 && rw > 0 {
-        let rr = totR - lr, rg = totG - lg, rb = totB - lb, ra = totA - la
-        let score = (lr * lr + lg * lg + lb * lb + 2 * la * la) / lw
-                  + (rr * rr + rg * rg + rb * rb + 2 * ra * ra) / rw
-        if score > bestScore {
-          bestScore = score
-          bestSplit = i + 1
-        }
-      }
-    }
-    buckets.append(makeBucket(Array(sorted[..<bestSplit])))
-    buckets.append(makeBucket(Array(sorted[bestSplit...])))
-  }
-
-  return buckets.map { b in
-    var sr = 0, sg = 0, sb = 0, sa = 0, tot = 0
-    for (c, n) in b.items {
-      sr += Int(c.r) * n; sg += Int(c.g) * n; sb += Int(c.b) * n; sa += Int(c.a) * n
-      tot += n
-    }
-    return RGBA(
-      r: UInt8((sr + tot / 2) / tot),
-      g: UInt8((sg + tot / 2) / tot),
-      b: UInt8((sb + tot / 2) / tot),
-      a: UInt8((sa + tot / 2) / tot))
-  }
-}
-
 func deflateBest(_ raw: [UInt8]) -> Data {
   var destLen = compressBound(uLong(raw.count))
   var outBuf = [UInt8](repeating: 0, count: Int(destLen))
@@ -173,78 +73,55 @@ func deflateBest(_ raw: [UInt8]) -> Data {
   return Data(outBuf[0..<Int(destLen)])
 }
 
-func encodeIndexedPNG(rgba: [UInt8], width: Int, height: Int) -> Data {
-  var counts: [RGBA: Int] = [:]
-  counts.reserveCapacity(4096)
-  for i in stride(from: 0, to: rgba.count, by: 4) {
-    let c = RGBA(r: rgba[i], g: rgba[i + 1], b: rgba[i + 2], a: rgba[i + 3])
-    counts[c, default: 0] += 1
-  }
+@inline(__always)
+func paeth(_ a: Int, _ b: Int, _ c: Int) -> Int {
+  let p = a + b - c
+  let pa = abs(p - a)
+  let pb = abs(p - b)
+  let pc = abs(p - c)
+  if pa <= pb && pa <= pc { return a }
+  return pb <= pc ? b : c
+}
 
-  var palette: [RGBA] = []
-  let transparent = RGBA(r: 0, g: 0, b: 0, a: 0)
-  if counts.removeValue(forKey: transparent) != nil {
-    palette.append(transparent)
-  }
-  let semi = counts.filter { $0.key.a < 255 }.map { ($0.key, $0.value) }.sorted {
-    ($0.0.a, $0.0.r, $0.0.g, $0.0.b) < ($1.0.a, $1.0.r, $1.0.g, $1.0.b)
-  }
-  let opaque = counts.filter { $0.key.a == 255 }.map { ($0.key, $0.value) }.sorted {
-    ($0.0.r, $0.0.g, $0.0.b) < ($1.0.r, $1.0.g, $1.0.b)
-  }
+// Lossless 32-bit RGBA PNG with optimal per-row PNG filter selection and level-9 DEFLATE.
+// Avoids indexed-palette PNGs, which macOS IconServices can mis-decode at small sizes in .icns.
+func encodeRGBAPNG(rgba: [UInt8], width: Int, height: Int) -> Data {
+  let strideBytes = width * 4
+  var raw = [UInt8](repeating: 0, count: height * (strideBytes + 1))
+  var candidates = [[UInt8]](repeating: [UInt8](repeating: 0, count: strideBytes), count: 5)
 
-  let remaining = 256 - palette.count
-  let semiSlots = min(
-    semi.count, max(0, min(48, remaining - min(opaque.count, remaining - min(semi.count, 32)))))
-  let opaqueSlots = remaining - semiSlots
-  palette.append(contentsOf: quantizeOtsu(semi, limit: semiSlots))
-  palette.append(contentsOf: quantizeOtsu(opaque, limit: opaqueSlots))
-  palette.sort { ($0.a, $0.r, $0.g, $0.b) < ($1.a, $1.r, $1.g, $1.b) }
-
-  var lookup: [RGBA: UInt8] = [:]
-  lookup.reserveCapacity(counts.count + 1)
-  func nearest(_ c: RGBA) -> UInt8 {
-    if let hit = lookup[c] { return hit }
-    var bestIdx = 0
-    var bestDist = Int.max
-    for (idx, p) in palette.enumerated() {
-      let dr = Int(c.r) - Int(p.r)
-      let dg = Int(c.g) - Int(p.g)
-      let db = Int(c.b) - Int(p.b)
-      let da = Int(c.a) - Int(p.a)
-      let d = dr * dr + dg * dg + db * db + 2 * da * da
-      if d < bestDist {
-        bestDist = d
-        bestIdx = idx
-        if d == 0 { break }
+  for y in 0..<height {
+    let rowOff = y * strideBytes
+    let prevOff = (y - 1) * strideBytes
+    var bestFilter = 0
+    var bestScore = Int.max
+    for f in 0..<5 {
+      var score = 0
+      for x in 0..<strideBytes {
+        let cur = Int(rgba[rowOff + x])
+        let a = x >= 4 ? Int(rgba[rowOff + x - 4]) : 0
+        let b = y > 0 ? Int(rgba[prevOff + x]) : 0
+        let c = (x >= 4 && y > 0) ? Int(rgba[prevOff + x - 4]) : 0
+        let pred: Int
+        switch f {
+        case 0: pred = 0
+        case 1: pred = a
+        case 2: pred = b
+        case 3: pred = (a + b) >> 1
+        default: pred = paeth(a, b, c)
+        }
+        let v = UInt8(truncatingIfNeeded: cur - pred)
+        candidates[f][x] = v
+        score += v < 128 ? Int(v) : 256 - Int(v)
+      }
+      if score < bestScore {
+        bestScore = score
+        bestFilter = f
       }
     }
-    let u = UInt8(bestIdx)
-    lookup[c] = u
-    return u
-  }
-
-  var raw = [UInt8](repeating: 0, count: height * (width + 1))
-  for y in 0..<height {
-    let dstRow = y * (width + 1)
-    raw[dstRow] = 0
-    let srcRow = y * width * 4
-    for x in 0..<width {
-      let off = srcRow + x * 4
-      raw[dstRow + 1 + x] = nearest(
-        RGBA(r: rgba[off], g: rgba[off + 1], b: rgba[off + 2], a: rgba[off + 3]))
-    }
-  }
-
-  var plte = Data(capacity: palette.count * 3)
-  var trns = Data()
-  var lastNonOpaque = -1
-  for (i, p) in palette.enumerated() {
-    plte.append(contentsOf: [p.r, p.g, p.b])
-    if p.a < 255 { lastNonOpaque = i }
-  }
-  if lastNonOpaque >= 0 {
-    for i in 0...lastNonOpaque { trns.append(palette[i].a) }
+    let dst = y * (strideBytes + 1)
+    raw[dst] = UInt8(bestFilter)
+    raw.replaceSubrange((dst + 1)..<(dst + 1 + strideBytes), with: candidates[bestFilter])
   }
 
   var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
@@ -265,11 +142,9 @@ func encodeIndexedPNG(rgba: [UInt8], width: Int, height: Int) -> Data {
   var hBE = UInt32(height).bigEndian
   ihdr.append(Data(bytes: &wBE, count: 4))
   ihdr.append(Data(bytes: &hBE, count: 4))
-  ihdr.append(contentsOf: [8, 3, 0, 0, 0])  // 8-bit indexed palette
+  ihdr.append(contentsOf: [8, 6, 0, 0, 0])  // 8-bit RGBA
   appendChunk("IHDR", ihdr)
   appendChunk("sRGB", Data([0]))
-  appendChunk("PLTE", plte)
-  if !trns.isEmpty { appendChunk("tRNS", trns) }
   appendChunk("IDAT", deflateBest(raw))
   appendChunk("IEND", Data())
   return png
@@ -350,7 +225,7 @@ func renderIconPNG(width w: Int, colorSpace srgb: CGColorSpace) -> Data {
       rgba[i + 3] = UInt8(a)
     }
   }
-  return encodeIndexedPNG(rgba: rgba, width: w, height: w)
+  return encodeRGBAPNG(rgba: rgba, width: w, height: w)
 }
 
 let dir = "build/Icon.iconset"

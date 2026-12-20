@@ -436,6 +436,7 @@ final class ActionPalette: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
     resetFinder()
     results.items = []
     entries.removeAll()
+    DispatchQueue.main.async { reclaimMemory() }
   }
   func windowWillClose(_ notification: Notification) { finish() }
   func windowDidResignKey(_ notification: Notification) {

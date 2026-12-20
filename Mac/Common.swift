@@ -1,4 +1,9 @@
 import Cocoa
+import Darwin.malloc
+
+func reclaimMemory() {
+  malloc_zone_pressure_relief(nil, 0)
+}
 
 func displayDateFormatter(withTime: Bool = false) -> DateFormatter {
   let formatter = DateFormatter()
@@ -229,13 +234,15 @@ class Surface: NSView {
   var fillColor: C? {
     didSet {
       guard fillColor != oldValue else { return }
-      if fillColor != nil { wantsLayer = true }
       needsDisplay = true
     }
   }
-  override var wantsUpdateLayer: Bool { true }
-  override func updateLayer() {
-    layer?.backgroundColor = fillColor?.cgColor
+  override var isOpaque: Bool { fillColor != nil && fillColor!.alphaComponent >= 1 }
+  override func draw(_ dirtyRect: NSRect) {
+    if let fillColor {
+      fillColor.setFill()
+      dirtyRect.fill()
+    }
   }
   override func layout() {
     super.layout()

@@ -301,6 +301,7 @@ final class Application: NSObject, NSApplicationDelegate {
       if args.isEmpty { restoreSession() } else { for path in args { open(path) } }
       if projects.isEmpty { picker.show() }
     }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { reclaimMemory() }
   }
   func applicationDidChangeScreenParameters(_ notification: Notification) {
     layouts.displaysChanged(self)

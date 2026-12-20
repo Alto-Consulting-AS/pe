@@ -265,6 +265,7 @@ final class Finder: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     project?.finder = nil
     project?.win.makeKeyAndOrderFront(nil)
     project?.win.makeFirstResponder(project?.code)
+    DispatchQueue.main.async { reclaimMemory() }
   }
 }
 

@@ -255,6 +255,7 @@ final class Difference: NSObject, NSWindowDelegate {
       pane.load("", colorizeNow: false)
     }
     onClose?()
+    DispatchQueue.main.async { reclaimMemory() }
   }
   @objc func options() { refresh() }
   func poll() { if right == "local" && stamp(root + "/" + file) != last { refresh(true) } }
