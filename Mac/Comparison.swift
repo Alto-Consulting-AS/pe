@@ -12,29 +12,52 @@ struct DiffLines {
   // A side with no missing lines already maps one-to-one. Avoid two full
   // index arrays for unchanged files and for the longer side of pure inserts.
   let count: Int
-  private var rows = [Int]()
-  private var offsets = [Int]()
-  init(_ kinds: [Int] = [], left: Bool = false) {
-    let gap = left ? 1 : 2
+  // Each side is limited to 8 MiB, so even all-newline inputs fit in UInt32.
+  private var rows = [UInt32]()
+  private var offsets = [UInt32]()
+  init(_ kinds: [UInt8] = [], left: Bool = false) {
+    let gap: UInt8 = left ? 1 : 2
     guard kinds.contains(gap) else {
       count = kinds.count
       return
     }
     offsets.reserveCapacity(kinds.count + 1)
     for (row, kind) in kinds.enumerated() {
-      offsets.append(rows.count)
-      if kind != gap { rows.append(row) }
+      offsets.append(UInt32(rows.count))
+      if kind != gap { rows.append(UInt32(row)) }
     }
-    offsets.append(rows.count)
+    offsets.append(UInt32(rows.count))
     count = rows.count
   }
   func row(_ line: Int) -> Int {
     if offsets.isEmpty { return (0..<count).contains(line) ? line : count }
-    return rows.indices.contains(line) ? rows[line] : offsets.count - 1
+    return rows.indices.contains(line) ? Int(rows[line]) : offsets.count - 1
   }
   func line(_ row: Int) -> Int {
     if offsets.isEmpty { return min(max(0, row), count) }
-    return offsets[min(max(0, row), offsets.count - 1)]
+    return Int(offsets[min(max(0, row), offsets.count - 1)])
+  }
+}
+
+// A normal pane is numbered consecutively, including across insertions on
+// the opposite side. Only collapsed context needs explicit line numbers.
+struct DiffNumbers {
+  private var first = 0
+  private var explicit = [Int]()
+  private(set) var count = 0
+  var indices: Range<Int> { 0..<count }
+  subscript(_ i: Int) -> Int { explicit.isEmpty ? first + i : explicit[i] }
+
+  mutating func append(start: Int, count length: Int, capacity: Int) {
+    if count == 0 { first = start }
+    if !explicit.isEmpty || start != first + count {
+      if explicit.isEmpty {
+        explicit.reserveCapacity(capacity)
+        explicit.append(contentsOf: first..<(first + count))
+      }
+      explicit.append(contentsOf: start..<(start + length))
+    }
+    count += length
   }
 }
 
@@ -63,17 +86,16 @@ extension Code {
     preferredColumn = desired
   }
   var diffTop: CGFloat { textContainerOrigin.y - visibleRect.minY }
-  func loadComparison(_ data: Row, _ runs: Rows, _ kinds: [Int]) {
+  func loadComparison(_ data: Row, _ runs: Rows, _ kinds: [UInt8]) {
     let side = isLeft ? 2 : 3
     mapping = DiffLines(kinds, left: isLeft)
-    numbers = []
-    numbers.reserveCapacity(mapping.count)
+    numbers = DiffNumbers()
     bands = []
     bands.reserveCapacity(mapping.count)
     for run in runs where run.num(0) != (isLeft ? 1 : 2) {
       let start = run.num(side)
       let count = run.num(1)
-      numbers.append(contentsOf: start..<(start + count))
+      numbers.append(start: start, count: count, capacity: mapping.count)
       bands.append(contentsOf: repeatElement(UInt8(run.num(0)), count: count))
     }
     load(data.str(0))
@@ -106,13 +128,13 @@ final class Connectors: NSView {
   weak var right: Code?
   var runs = [(start: Int, end: Int, kind: Int)]()
   override var isFlipped: Bool { true }
-  func configure(_ kinds: [Int]) {
+  func configure(_ kinds: [UInt8]) {
     runs.removeAll()
     for (i, k) in kinds.enumerated() where (1...3).contains(k) {
-      if let last = runs.last, last.kind == k && last.end == i {
+      if let last = runs.last, last.kind == Int(k) && last.end == i {
         runs[runs.count - 1].end += 1
       } else {
-        runs.append((i, i + 1, k))
+        runs.append((i, i + 1, Int(k)))
       }
     }
     needsDisplay = true
@@ -158,12 +180,13 @@ final class Connectors: NSView {
       let start = max(0, Int(-top / h))
       let end = min(v.numbers.count, start + Int(bounds.height / h) + 2)
       guard start < end else { continue }
+      let activeLine = v === window?.firstResponder ? v.caretLine : -1
+      let font = mono(max(8, v.textSize - 2))
+      let normal: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: C(0x818587)]
+      let current: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: C.white]
       for i in start..<end where v.numbers[i] > 0 {
-        let active = v === window?.firstResponder && i == v.caretLine
         let n = String(v.numbers[i])
-        let attrs: [NSAttributedString.Key: Any] = [
-          .font: mono(max(8, v.textSize - 2)), .foregroundColor: active ? C.white : C(0x818587),
-        ]
+        let attrs = i == activeLine ? current : normal
         let size = n.size(withAttributes: attrs)
         n.draw(
           at: .init(x: x - size.width, y: top + CGFloat(i) * h + (h - size.height) / 2),

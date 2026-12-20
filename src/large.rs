@@ -18,17 +18,19 @@ static MAP: LazyLock<Mutex<HashMap<String, Shared>>> = LazyLock::new(Default::de
 fn scan(p: &str, w: Weak<Mutex<Index>>) -> Result<(), String> {
     let mut file = fs::File::open(p).map_err(err)?;
     let mut buf = vec![0; 1024 * 1024];
+    let (mut start, mut line) = {
+        let Some(a) = w.upgrade() else { return Ok(()) };
+        let g = a.lock().unwrap();
+        (g.bytes, g.lines)
+    };
+    file.seek(SeekFrom::Start(start)).map_err(err)?;
+    let mut points = Vec::new();
     while let Some(a) = w.upgrade() {
-        let (start, mut line) = {
-            let g = a.lock().unwrap();
-            (g.bytes, g.lines)
-        };
-        file.seek(SeekFrom::Start(start)).map_err(err)?;
         let n = file.read(&mut buf).map_err(err)?;
         if n == 0 {
             break;
         }
-        let mut points = vec![];
+        points.clear();
         for i in memchr_iter(b'\n', &buf[..n]) {
             line += 1;
             if line % 512 == 0 {
@@ -36,9 +38,10 @@ fn scan(p: &str, w: Weak<Mutex<Index>>) -> Result<(), String> {
             }
         }
         let mut g = a.lock().unwrap();
-        g.checkpoints.extend(points);
+        g.checkpoints.extend_from_slice(&points);
         g.lines = line;
-        g.bytes += n as u64;
+        start += n as u64;
+        g.bytes = start;
     }
     Ok(())
 }
@@ -87,84 +90,101 @@ pub fn run(op: &str, p: &str, id: &str, arg: &Value) -> Result<Value, String> {
     drop(g);
     let mut f = fs::File::open(p).map_err(err)?;
     f.seek(SeekFrom::Start(offset)).map_err(err)?;
+    if op == "seek" {
+        return seek(f, arg, offset, line, target);
+    }
     let mut buf = vec![0; 256 * 1024];
     let mut out = Vec::new();
     let mut pos = offset;
-    let needle = arg["q"].as_str().unwrap_or("");
-    let finder = memchr::memmem::Finder::new(needle);
-    let mut carry = Vec::new();
     let mut resume = 0;
-    let from = arg["from"].as_u64().unwrap_or(0);
     let mut line_start = offset;
-    let mut carry_start = offset;
     loop {
         let n = f.read(&mut buf).map_err(err)?;
         if n == 0 {
             break;
         }
-        if op == "seek" {
-            if cancelled(arg) {
-                return Err("Cancelled".into());
+        let mut start = 0;
+        for i in memchr_iter(b'\n', &buf[..n]) {
+            if line >= target {
+                out.extend_from_slice(&buf[start..=i])
             }
-            let old = carry.len();
-            carry.extend_from_slice(&buf[..n]);
-            let mut last = 0;
-            for at in finder.find_iter(&carry) {
-                if at + needle.len() <= old {
-                    continue;
-                }
-                line += memchr_iter(b'\n', &carry[last..at]).count() as u64;
-                last = at;
-                let hit = pos - old as u64 + at as u64;
-                if line >= target && hit >= from {
-                    let start = memchr::memrchr(b'\n', &carry[..at])
-                        .map_or(carry_start, |i| pos - old as u64 + i as u64 + 1);
-                    return Ok(json!([line, hit, start]));
-                }
-            }
-            line += memchr_iter(b'\n', &carry[last..]).count() as u64;
-            let cut = carry.len().saturating_sub(needle.len().saturating_sub(1));
-            line -= memchr_iter(b'\n', &carry[cut..]).count() as u64;
-            if let Some(i) = memchr::memrchr(b'\n', &carry[..cut]) {
-                carry_start = pos - old as u64 + i as u64 + 1
-            }
-            carry.drain(..cut);
-        } else {
-            let mut start = 0;
-            for i in memchr_iter(b'\n', &buf[..n]) {
-                if line >= target {
-                    out.extend_from_slice(&buf[start..=i])
-                }
-                start = i + 1;
-                line_start = pos + start as u64;
-                line += 1;
-                if line >= target + 350 || out.len() >= 524288 {
-                    break;
-                }
-            }
+            start = i + 1;
+            line_start = pos + start as u64;
+            line += 1;
             if line >= target + 350 || out.len() >= 524288 {
                 break;
             }
-            if line >= target {
-                out.extend_from_slice(&buf[start..n]);
-                if out.len() >= 262144 {
-                    if pos + n as u64 > line_start {
-                        resume = pos + n as u64;
-                    }
-                    break;
+        }
+        if line >= target + 350 || out.len() >= 524288 {
+            break;
+        }
+        if line >= target {
+            out.extend_from_slice(&buf[start..n]);
+            if out.len() >= 262144 {
+                if pos + n as u64 > line_start {
+                    resume = pos + n as u64;
                 }
+                break;
             }
         }
         pos += n as u64;
     }
-    if op == "seek" {
-        return Err("No further matches".into());
-    }
-    Ok(json!([
-        target,
-        total,
-        String::from_utf8_lossy(&out),
-        size,
-        resume
+    Ok(Value::Array(vec![
+        target.into(),
+        total.into(),
+        utf8_lossy(out).into(),
+        size.into(),
+        resume.into(),
     ]))
+}
+
+// Read directly after the previous block's unmatched suffix. Keep at most
+// needle.len() - 1 bytes, so no complete match can be counted twice.
+fn seek(
+    mut f: fs::File,
+    arg: &Value,
+    mut offset: u64,
+    mut line: u64,
+    target: u64,
+) -> Result<Value, String> {
+    let needle = s(arg, "q");
+    let finder = memchr::memmem::Finder::new(needle);
+    let from = arg["from"].as_u64().unwrap_or(0);
+    let mut line_start = offset;
+    let overlap = needle.len().saturating_sub(1);
+    const BLOCK: usize = 256 * 1024;
+    let mut buf = vec![0; BLOCK + overlap.min(BLOCK)];
+    let mut kept = 0;
+    loop {
+        if cancelled(arg) {
+            return Err("Cancelled".into());
+        }
+        if kept + BLOCK > buf.len() {
+            buf.resize(kept + BLOCK, 0);
+        }
+        let n = f.read(&mut buf[kept..kept + BLOCK]).map_err(err)?;
+        if n == 0 {
+            return Err("No further matches".into());
+        }
+        let data = &buf[..kept + n];
+        let mut last = 0;
+        for at in finder.find_iter(data) {
+            line += memchr_iter(b'\n', &data[last..at]).count() as u64;
+            last = at;
+            let hit = offset + at as u64;
+            if line >= target && hit >= from {
+                let start = memchr::memrchr(b'\n', &data[..at])
+                    .map_or(line_start, |i| offset + i as u64 + 1);
+                return Ok(json!([line, hit, start]));
+            }
+        }
+        let cut = data.len().saturating_sub(overlap);
+        line += memchr_iter(b'\n', &data[last..cut]).count() as u64;
+        if let Some(i) = memchr::memrchr(b'\n', &data[..cut]) {
+            line_start = offset + i as u64 + 1;
+        }
+        kept = data.len() - cut;
+        buf.copy_within(cut..cut + kept, 0);
+        offset += cut as u64;
+    }
 }

@@ -1,6 +1,6 @@
 use super::{cancelled, files_in, s};
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -211,8 +211,20 @@ pub(super) fn search(a: &Value) -> Result<Value, String> {
     let rows: Vec<_> = best
         .into_iter()
         .map(|(_, _, path, line, col, id, kind)| {
-            json!([path, line, id, kind, col, id.encode_utf16().count()])
+            let length = id.encode_utf16().count();
+            Value::Array(vec![
+                path.into(),
+                line.into(),
+                id.into(),
+                kind.into(),
+                col.into(),
+                length.into(),
+            ])
         })
         .collect();
-    Ok(json!([rows, skipped, limited]))
+    Ok(Value::Array(vec![
+        Value::Array(rows),
+        skipped.into(),
+        limited.into(),
+    ]))
 }

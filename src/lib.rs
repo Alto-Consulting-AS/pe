@@ -13,6 +13,9 @@ mod large;
 fn err(e: impl ToString) -> String {
     e.to_string()
 }
+fn utf8_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
@@ -157,10 +160,12 @@ fn search(a: &Value) -> Result<Value, String> {
             continue;
         }
         use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        text.hash(&mut h);
-        let stamp = h.finish().to_string();
-        if replacing && a["files"][name] != stamp {
+        let stamp = std::cell::LazyCell::new(|| {
+            let mut h = DefaultHasher::new();
+            text.hash(&mut h);
+            h.finish().to_string()
+        });
+        if replacing && a["files"][name] != *stamp {
             skipped += 1;
             continue;
         }
@@ -187,12 +192,16 @@ fn search(a: &Value) -> Result<Value, String> {
                         name,
                         i + 1,
                         body[begin..].chars().take(240).collect::<String>(),
-                        stamp,
+                        *stamp,
                         body[..m.start()].encode_utf16().count(),
                         m.as_str().encode_utf16().count()
                     ]));
                     if result.len() >= 1000 {
-                        return Ok(json!([result, skipped, true]));
+                        return Ok(Value::Array(vec![
+                            Value::Array(result),
+                            skipped.into(),
+                            true.into(),
+                        ]));
                     }
                 }
             } else if replacing {
@@ -212,7 +221,12 @@ fn search(a: &Value) -> Result<Value, String> {
             fs::rename(temp, path).map_err(err)?;
         }
     }
-    Ok(json!([result, skipped, false, count]))
+    Ok(Value::Array(vec![
+        Value::Array(result),
+        skipped.into(),
+        false.into(),
+        count.into(),
+    ]))
 }
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r###"(?m)(//[^\n]*|/\*(?s:.*?)\*/|\#[^\n]*|-- [^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`[^`\n]*`)|\b(\d[\d._a-fA-Fx]*)\b|\b((?i:as|async|await|abstract|break|case|catch|class|const|continue|def|default|delete|do|else|elif|enum|except|export|extends|extern|false|final|finally|fn|for|from|fun|function|if|impl|import|in|interface|is|let|loop|match|mod|move|mut|new|none|null|package|pass|private|protected|pub|public|ref|return|self|static|str|struct|super|switch|throw|throws|trait|true|try|type|use|unsafe|val|var|void|where|while|with|yield|select|insert|into|update|set|join|order|by|group|and|or|not|then|fi|done|echo|end))\b|([A-Za-z_$][\w$]*!?\s*\()|([[:alpha:]_][\w.-]*\s*[:=])"###).unwrap()
@@ -306,8 +320,7 @@ fn preview(a: &Value) -> Result<Value, String> {
         }
     }
     out.truncate(48000);
-    let text = String::from_utf8_lossy(&out);
-    Ok(json!([start, text]))
+    Ok(Value::Array(vec![start.into(), utf8_lossy(out).into()]))
 }
 pub fn dispatch(a: &Value) -> Result<Value, String> {
     let p = s(a, "p");
@@ -352,7 +365,7 @@ pub unsafe extern "C" fn editor_call(ptr: *const c_char, sides: *mut *mut c_char
             Err(e) => json!({"error":e}),
         }
     })
-    .unwrap_or(json!({"error":"Operation failed"}));
+    .unwrap_or_else(|_| json!({"error":"Operation failed"}));
     CString::new(v.to_string()).unwrap().into_raw()
 }
 #[unsafe(no_mangle)]

@@ -45,7 +45,8 @@ func commitView(_ r: Row, zoom: PaneZoom) -> NSView {
   return v
 }
 class MapStrip: NSView {
-  var kinds = [Int]()
+  var kinds = [UInt8]()
+  weak var connectors: Connectors?
   var jump: ((Int) -> Void)?
   override func mouseDown(with event: NSEvent) {
     jump?(
@@ -53,10 +54,20 @@ class MapStrip: NSView {
     )
   }
   override func draw(_ r: R) {
-    for (i, k) in kinds.enumerated() where k > 0 && k < 4 {
-      [base, green, red, accent][k].setFill()
-      R(x: 1, y: bounds.height * (1 - CGFloat(i + 1) / CGFloat(kinds.count)), width: 5, height: 3)
-        .fill()
+    guard let connectors, !kinds.isEmpty else { return }
+    let step = bounds.height / CGFloat(kinds.count)
+    let colors = [base, green, red, accent]
+    for run in connectors.runs {
+      colors[run.kind].setFill()
+      if step <= 3 {
+        // Adjacent marks overlap. Draw their union once for the whole run.
+        R(x: 1, y: bounds.height - CGFloat(run.end) * step, width: 5,
+          height: 3 + CGFloat(run.end - run.start - 1) * step).fill()
+      } else {
+        for i in run.start..<run.end {
+          R(x: 1, y: bounds.height - CGFloat(i + 1) * step, width: 5, height: 3).fill()
+        }
+      }
     }
   }
 }
@@ -94,6 +105,7 @@ class Difference: NSObject, NSWindowDelegate {
       c.font = .systemFont(ofSize: 12)
     }
     lhs.1.isLeft = true
+    strip.connectors = connectors
     connectors.left = lhs.1
     connectors.right = rhs.1
     connectors.bg(diffBase)
@@ -201,7 +213,7 @@ class Difference: NSObject, NSWindowDelegate {
       pane.observer = nil
       scroll.documentView = nil
       pane.mapping = DiffLines()
-      pane.numbers = []
+      pane.numbers = DiffNumbers()
       pane.bands = []
       pane.load("")
     }
@@ -232,7 +244,7 @@ class Difference: NSObject, NSWindowDelegate {
       guard let s = self, s.generation == token else { return }
       let runs = r.row.rows(0)
       s.changes = r.row.indices.contains(1) ? r.row[1] as? [Int] ?? [] : []
-      s.strip.kinds = runs.flatMap { repeatElement($0.num(0), count: $0.num(1)) }
+      s.strip.kinds = runs.flatMap { repeatElement(UInt8($0.num(0)), count: $0.num(1)) }
       s.strip.needsDisplay = true
       s.syncing = true
       s.connectors.configure(s.strip.kinds)

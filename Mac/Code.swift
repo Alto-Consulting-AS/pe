@@ -11,7 +11,7 @@ class Code: NSTextView, NSTextStorageDelegate {
   private var loadingText = false
   private(set) var paneZoom = PaneZoom(.editor)
   var textSize: CGFloat { paneZoom.size }
-  var starts = [0], numbers = [Int](), markers = Set<Int>(), offset = 0, stack = [NSRange](),
+  var starts = [0], numbers = DiffNumbers(), markers = Set<Int>(), offset = 0, stack = [NSRange](),
     folds = [NSRange]()
   var highlights = [NSRange](), bands = [UInt8](), isLeft = false, wrap = false
   var preferredColumn: Int?
@@ -110,6 +110,7 @@ class Code: NSTextView, NSTextStorageDelegate {
     setSelectedRange(NSRange(location: 0, length: 0))
     undoManager?.removeAllActions(withTarget: self)
     starts = [0]
+    if inDiff { starts.reserveCapacity(mapping.count + 1) }
     appendBreaks(text, offset: 0, to: &starts)
     lastRange = nil
     loadingText = false

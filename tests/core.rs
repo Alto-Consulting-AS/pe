@@ -30,6 +30,33 @@ fn large_file_checks() {
     fs::remove_file(path).unwrap();
 }
 #[test]
+fn seek_preserves_line_offsets_across_buffers() {
+    const BLOCK: usize = 256 * 1024;
+    let path = std::env::temp_dir().join(format!("pe-{}-boundary", std::process::id()));
+    let mut bytes = "early match\n".to_owned();
+    bytes.push_str(&"a".repeat(BLOCK - 3 - bytes.len()));
+    bytes.push_str("x\ny🦀 match\n");
+    bytes.push_str(&"b".repeat(BLOCK + 4));
+    bytes.push_str("match");
+    fs::write(&path, &bytes).unwrap();
+    let run = |q: &str, from: usize| {
+        dispatch(&json!({"op":"seek","p":path,"q":q,"id":"boundary","from":from})).unwrap()
+    };
+    assert_eq!(run("x\ny🦀", 0), json!([1, BLOCK - 3, 12]));
+    assert_eq!(run("match", 12), json!([2, BLOCK + 5, BLOCK - 1]));
+    assert_eq!(
+        run("match", BLOCK + 6),
+        json!([3, bytes.len() - 5, BLOCK + 11])
+    );
+    assert_eq!(
+        run(&"b".repeat(BLOCK + 3), 0),
+        json!([3, BLOCK + 11, BLOCK + 11])
+    );
+    dispatch(&json!({"op":"drop","id":"boundary"})).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn safe_search_and_replace() {
     let dir = std::env::temp_dir().join(format!("editor-{}-search", std::process::id()));
     fs::create_dir(&dir).unwrap();

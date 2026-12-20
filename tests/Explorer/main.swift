@@ -444,7 +444,7 @@ print("Divider, Git keyboard, action search, editor focus and diff frame checks 
 let comparison = Difference(p.root, ["example.rs"], 0, "HEAD", "local", frame: p.win.frame)
 let leftCode = comparison.lhs.1
 let rightCode = comparison.rhs.1
-let kinds = [0, 1, 1, 0, 2, 3, 0]
+let kinds: [UInt8] = [0, 1, 1, 0, 2, 3, 0]
 let sample: Rows = [
   [0, 1, 1424, 1424], [1, 2, 0, 1425], [0, 1, 1425, 1427], [2, 1, 1426, 0], [3, 1, 1427, 1428],
   [0, 1, 1428, 1429],
@@ -458,7 +458,7 @@ rightCode.loadComparison(
   ["start\ninserted\nsecond\ncommon\nnew\nend\n", [[4, 0, 3]]], sample, kinds)
 precondition(!leftCode.isEditable && !rightCode.isEditable)
 precondition(leftCode.string == "start\ncommon\ndeleted\nold\nend\n")
-precondition(rightCode.numbers == [1424, 1425, 1426, 1427, 1428, 1429])
+precondition(rightCode.numbers.indices.map { rightCode.numbers[$0] } == [1424, 1425, 1426, 1427, 1428, 1429])
 precondition(leftCode.highlights.first?.location == leftCode.starts[3])
 precondition(rightCode.highlights.first?.location == rightCode.starts[4])
 precondition(comparison.connectors.runs.count == 3)
@@ -474,7 +474,7 @@ precondition(comparison.handle("$f7") && comparison.active === rightCode)
 precondition(
   comparison.handle("^$tab") && comparison.active === leftCode && leftCode.caretLine == 1)
 comparison.win.close()
-for kinds in [[], [0,0,3,0], [0,1,1,3,2,2,0], [2,2,2], [1,1,1]] as [[Int]] {
+for kinds in [[], [0,0,3,0], [0,1,1,3,2,2,0], [2,2,2], [1,1,1]] as [[UInt8]] {
   for left in [true,false] {
     let map = DiffLines(kinds, left: left)
     let kept = kinds.indices.filter { kinds[$0] != (left ? 1 : 2) }
@@ -483,6 +483,11 @@ for kinds in [[], [0,0,3,0], [0,1,1,3,2,2,0], [2,2,2], [1,1,1]] as [[Int]] {
     for row in 0...kinds.count { precondition(map.line(row) == kept.filter { $0 < row }.count) }
   }
 }
+var foldedNumbers = DiffNumbers()
+for n in [1, 2, 0, 78, 79, 0, 120] {
+  foldedNumbers.append(start: n, count: 1, capacity: 7)
+}
+precondition(foldedNumbers.indices.map { foldedNumbers[$0] } == [1, 2, 0, 78, 79, 0, 120])
 print("Diff mapping, word marks, caret, line numbers, arrows and change navigation passed")
 
 // Recreate a project from its saved state, including a non-last active tab.

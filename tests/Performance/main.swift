@@ -95,7 +95,7 @@ bench("diff", max(1, comparisons)) { _ in
   precondition(r.error.isEmpty, r.error)
   if changed { precondition(!r.row.rows(0).filter { $0.num(0) == 3 }.isEmpty) }
   let rows = r.row.rows(0)
-  let kinds = rows.flatMap { repeatElement($0.num(0), count: $0.num(1)) }
+  let kinds = rows.flatMap { repeatElement(UInt8($0.num(0)), count: $0.num(1)) }
   for v in [d.lhs.1, d.rhs.1] {
     v.loadComparison(r.row[v.isLeft ? 2 : 3] as! Row, rows, kinds)
     precondition(v.numbers.count == 30000)
@@ -134,3 +134,10 @@ paletteWindow.owner = nil
 paletteWindow.dismiss()
 RunLoop.current.run(until: Date().addingTimeInterval(0.15))
 memory("search closed")
+bench("jump end", 1) { _ in
+  code.jump(29999)
+  precondition(code.selectedRange().location == code.starts[29999])
+}
+bench("jump across", 8) { i in
+  code.jump([0, 23000, 5000, 29500, 14000, 300, 20000, 10000][i])
+}

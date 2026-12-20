@@ -18,8 +18,7 @@ fn git(p: &str, args: &[&str]) -> Result<String, String> {
     if !r.status.success() {
         return Err(String::from_utf8_lossy(&r.stderr).trim().into());
     }
-    Ok(String::from_utf8(r.stdout)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    Ok(utf8_lossy(r.stdout))
 }
 fn snapshot(p: &str, rev: &str, file: &str) -> Result<String, String> {
     if rev.is_empty() {
@@ -81,9 +80,11 @@ struct Side {
     line: usize,
 }
 impl Side {
-    fn append(&mut self, text: &str, marks: &[[usize; 2]]) {
-        self.text.push_str(text);
-        self.text.push('\n');
+    fn append(&mut self, text: &str, marks: &[[usize; 2]], reuse: bool) {
+        if !reuse {
+            self.text.push_str(text);
+            self.text.push('\n');
+        }
         self.marks
             .extend(marks.iter().map(|[col, len]| [self.line, *col, *len]));
         self.line += 1;
@@ -103,45 +104,86 @@ fn display_line<'a>(lines: &[&'a str], number: usize) -> std::borrow::Cow<'a, st
         format!("{t} ⏎̸").into()
     }
 }
-fn diff(a: &str, b: &str, ignore: bool, fold: bool) -> Result<Value, String> {
-    if memchr::memchr_iter(b'\n', a.as_bytes()).count()
-        + memchr::memchr_iter(b'\n', b.as_bytes()).count()
-        > 100000
-    {
+fn diff(old: String, new: Option<String>, ignore: bool, fold: bool) -> Result<Value, String> {
+    let a = old.as_str();
+    let b = new.as_deref().unwrap_or(a);
+    let left_count = memchr::memchr_iter(b'\n', a.as_bytes()).count();
+    let right_count = if new.is_some() {
+        memchr::memchr_iter(b'\n', b.as_bytes()).count()
+    } else {
+        left_count
+    };
+    if left_count + right_count > 100000 {
         return Err("Diff exceeds 100,000 combined lines".into());
     }
-    let left: Vec<_> = a.split_inclusive('\n').collect();
-    let right: Vec<_> = b.split_inclusive('\n').collect();
+    // The panes already use LF text. Hand them the original snapshots when
+    // there are no folded ranges, carriage returns or missing newline markers.
+    let plain = |t: &str| {
+        (t.is_empty() || t.ends_with('\n')) && memchr::memchr(b'\r', t.as_bytes()).is_none()
+    };
+    let reuse = !fold && plain(a) && (new.is_none() || plain(b));
+    let same = new.is_none() || a == b;
+    if reuse && same {
+        let runs = if left_count == 0 {
+            json!([])
+        } else {
+            json!([[0, left_count, 1, 1]])
+        };
+        let right = new.unwrap_or_else(|| old.clone());
+        return Ok(Value::Array(vec![
+            runs,
+            json!([]),
+            Value::Array(vec![old.into(), json!([])]),
+            Value::Array(vec![right.into(), json!([])]),
+        ]));
+    }
+    fn lines(text: &str, breaks: usize) -> Vec<&str> {
+        let mut lines =
+            Vec::with_capacity(breaks + usize::from(!text.is_empty() && !text.ends_with('\n')));
+        lines.extend(text.split_inclusive('\n'));
+        lines
+    }
+    let left = lines(a, left_count);
+    let other;
+    let right = if same {
+        &left
+    } else {
+        other = lines(b, right_count);
+        &other
+    };
     let normalized = |lines: &[&str]| {
         lines
             .iter()
             .map(|s| s.split_whitespace().collect::<String>())
             .collect::<Vec<_>>()
     };
-    let (x, y, xx, yy);
-    let (first, second) = if ignore {
-        x = normalized(&left);
-        y = normalized(&right);
-        xx = x.iter().map(String::as_str).collect::<Vec<_>>();
-        yy = y.iter().map(String::as_str).collect::<Vec<_>>();
-        (&xx, &yy)
-    } else {
-        (&left, &right)
-    };
     // Compare slices directly. Myers skips equal prefixes and suffixes
     // without first allocating a hash table for every distinct source line.
-    let ops = similar::capture_diff_slices_deadline(
-        similar::Algorithm::Myers,
-        first,
-        second,
-        Some(std::time::Instant::now() + std::time::Duration::from_millis(800)),
-    );
+    fn compare<T: Eq + Ord + std::hash::Hash>(first: &[T], second: &[T]) -> Vec<similar::DiffOp> {
+        similar::capture_diff_slices_deadline(
+            similar::Algorithm::Myers,
+            first,
+            second,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(800)),
+        )
+    }
+    let ops = if same {
+        vec![similar::DiffOp::Equal {
+            old_index: 0,
+            new_index: 0,
+            len: left.len(),
+        }]
+    } else if ignore {
+        compare(&normalized(&left), &normalized(right))
+    } else {
+        compare(&left, right)
+    };
     let mut runs = Vec::<[usize; 4]>::new();
     let mut changes = vec![];
     let mut count = 0;
     let mut lhs = Side::default();
     let mut rhs = Side::default();
-    if !fold {
+    if !fold && !reuse {
         lhs.text.reserve(a.len());
         rhs.text.reserve(b.len());
     }
@@ -153,13 +195,20 @@ fn diff(a: &str, b: &str, ignore: bool, fold: bool) -> Result<Value, String> {
             changes.push(count)
         }
         let n = l.len().max(r.len());
+        if reuse && equal {
+            runs.push([0, n, l.start + 1, r.start + 1]);
+            lhs.line += n;
+            rhs.line += n;
+            count += n;
+            continue;
+        }
         for i in 0..n {
             if fold && equal && n > 16 && i >= 5 && i < n - 5 {
                 if i == 5 {
                     let t = format!("⋯  {} unchanged lines", n - 10);
                     runs.push([4, 1, 0, 0]);
-                    lhs.append(&t, &[]);
-                    rhs.append(&t, &[]);
+                    lhs.append(&t, &[], false);
+                    rhs.append(&t, &[], false);
                     count += 1;
                 }
                 continue;
@@ -167,7 +216,7 @@ fn diff(a: &str, b: &str, ignore: bool, fold: bool) -> Result<Value, String> {
             let li = if i < l.len() { l.start + i + 1 } else { 0 };
             let ri = if i < r.len() { r.start + i + 1 } else { 0 };
             let u = display_line(&left, li);
-            let v = display_line(&right, ri);
+            let v = display_line(right, ri);
             let k = if equal {
                 0
             } else if li == 0 {
@@ -183,10 +232,10 @@ fn diff(a: &str, b: &str, ignore: bool, fold: bool) -> Result<Value, String> {
                 [vec![], vec![]]
             };
             if li != 0 {
-                lhs.append(&u, &marks[0]);
+                lhs.append(&u, &marks[0], reuse);
             }
             if ri != 0 {
-                rhs.append(&v, &marks[1]);
+                rhs.append(&v, &marks[1], reuse);
             }
             if let Some(run) = runs.last_mut()
                 && run[0] == k
@@ -197,6 +246,10 @@ fn diff(a: &str, b: &str, ignore: bool, fold: bool) -> Result<Value, String> {
             }
             count += 1;
         }
+    }
+    if reuse {
+        lhs.text = old;
+        rhs.text = new.expect("identical revisions returned early");
     }
     Ok(Value::Array(vec![
         json!(runs),
@@ -521,7 +574,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
                     Some(json!([name, label]))
                 })
                 .collect();
-            Ok(json!(rows))
+            Ok(Value::Array(rows))
         }
         "authors" => {
             let mut args = vec!["shortlog", "-sne", "--all"];
@@ -538,7 +591,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
                     seen.insert(email.to_owned()).then(|| json!([email, name]))
                 })
                 .collect();
-            Ok(json!(rows))
+            Ok(Value::Array(rows))
         }
         "log" => {
             let lines = log_lines(a)?;
@@ -584,7 +637,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
                     edges
                 ]))
             }
-            Ok(json!(rows))
+            Ok(Value::Array(rows))
         }
         "status" => status(a),
         "files" => {
@@ -622,14 +675,8 @@ pub fn run(a: &Value) -> Result<Value, String> {
         "diff" => {
             let left = s(a, "left");
             let old = snapshot(p, left, f)?;
-            let new;
-            let right = if left == rev {
-                &old
-            } else {
-                new = snapshot(p, rev, f)?;
-                &new
-            };
-            diff(&old, right, a["ignore"] == true, a["fold"] == true)
+            let new = (left != rev).then(|| snapshot(p, rev, f)).transpose()?;
+            diff(old, new, a["ignore"] == true, a["fold"] == true)
         }
         "markers" => {
             let t = g(&[
@@ -660,6 +707,9 @@ pub fn run(a: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn diff(a: &str, b: &str, ignore: bool, fold: bool) -> Result<Value, String> {
+        super::diff(a.into(), Some(b.into()), ignore, fold)
+    }
     #[test]
     fn changes() {
         let d = diff("old name\nkeep\n", "new name\nkeep\nadded\n", false, false).unwrap();
@@ -669,6 +719,25 @@ mod tests {
         assert_eq!(d[0][0][0], 3);
         assert_eq!(d[0][2][0], 1);
         assert_eq!(diff("  a\n", "a\n", true, false).unwrap()[1], json!([]));
+    }
+
+    #[test]
+    fn snapshot_reuse_matches_rendered_lines() {
+        let old = "first\n🦀 old\nkeep\n";
+        let new = "first\n🦀 new\nextra\nkeep\n";
+        let result = diff(old, new, false, false).unwrap();
+        assert_eq!(result, diff(old, new, false, true).unwrap());
+        assert_eq!(result[2][1], json!([[1, 3, 3]]));
+        assert_eq!(result[3][0], new);
+        for t in ["", "a\n", "a\r\n", "a", "x\r\ny"] {
+            let same = super::diff(t.into(), None, false, false).unwrap();
+            assert_eq!(same, diff(t, t, true, true).unwrap());
+        }
+        assert_eq!(diff("a\r\n", "a\n", false, false).unwrap()[2][0], "a\n");
+        let ignored = diff("  a\n", "a\n", true, false).unwrap();
+        assert_eq!(ignored[2][0], "  a\n");
+        assert_eq!(ignored[3][0], "a\n");
+        assert!(super::diff("x\n".repeat(50_001), None, false, false).is_err());
     }
 
     #[test]
