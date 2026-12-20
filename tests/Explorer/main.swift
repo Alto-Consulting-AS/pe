@@ -3,6 +3,34 @@ import Cocoa
 let application = NSApplication.shared
 application.setActivationPolicy(.prohibited)
 autoreleasepool {
+  let pos = LinePosition(line: 16, column: 30)
+  precondition(LinePosition.parse("17:31", currentLine: 0) == pos)
+  precondition(LinePosition.parse(" : 31 ", currentLine: 16) == pos)
+  precondition(LinePosition.parse("17", currentLine: 0) == LinePosition(line: 16, column: 0))
+  for invalid in ["", "0", "-1", "1:0", "17:", "1:2:3", "abc", ":"] {
+    precondition(LinePosition.parse(invalid, currentLine: 16) == nil)
+  }
+  let panel = GoToLinePanel(pos)
+  precondition(panel.field.stringValue == "17:31")
+  panel.field.stringValue = "0"
+  panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+  precondition(!panel.confirm.isEnabled)
+  let (_, code) = Code.make(true)
+  code.load("one\r\n🦀abc\n\nend")
+  code.goTo(LinePosition(line: 0, column: Int.max))
+  precondition(code.caretPosition.display == "1:4")
+  code.goTo(LinePosition(line: 1, column: 1))
+  precondition(code.caretPosition.display == "2:1")
+  code.goTo(LinePosition(line: 1, column: 3))
+  precondition(code.caretPosition.display == "2:4")
+  code.goTo(LinePosition(line: 2, column: 8))
+  precondition(code.caretPosition.display == "3:1")
+  code.offset = 1_000_000
+  code.goTo(LinePosition(line: 0, column: 2))
+  precondition(code.caretPosition.display == "1000001:3")
+  print("Go to Line:Column parsing, validation, Unicode, CRLF and paged offsets passed")
+}
+autoreleasepool {
   let (_, editor) = Code.make(true)
   editor.load("🦀\r\nabc\nlast")
   let storage = editor.textStorage!
@@ -306,13 +334,26 @@ do {
   precondition((try? PERelease(sha: "bad", channel: .latest)) == nil)
   precondition((try? PERelease(sha: sha, channel: .stable, stableTag: "v1.2.3")) != nil)
   precondition((try? PERelease(sha: sha, channel: .stable, stableTag: "other")) == nil)
+  precondition(p.updateButton == nil)
   let gap = p.layoutUpdateButton(available: true, updating: nil, w: 800, h: 510, header: 32)
-  precondition(!p.updateButton.isHidden && p.updateButton.isEnabled)
-  precondition(p.updateButton.frame.minX >= 800 - gap && p.updateButton.frame.maxX <= 800)
-  _ = p.layoutUpdateButton(available: true, updating: "Downloading…", w: 800, h: 510, header: 32)
-  precondition(!p.updateButton.isEnabled)
+  let button = p.updateButton!
+  precondition(button.isEnabled)
+  precondition(button.frame.minX >= 800 - gap && button.frame.maxX <= 800)
+  precondition(gap <= 90 && button.title == "Update")
+  var spinner: CAShapeLayer?
+  for stage in ["Downloading…", "Verifying…", "Restarting…"] {
+    let slot = p.layoutUpdateButton(available: true, updating: stage, w: 800, h: 510, header: 32)
+    button.layoutSubtreeIfNeeded()
+    let indicator = button.spinner!
+    precondition(indicator.superlayer === button.layer)
+    if let spinner { precondition(spinner === indicator) }
+    spinner = indicator
+    precondition(!button.isEnabled && slot == 108)
+    precondition(button.bounds.contains(indicator.frame))
+    precondition(button.title == String(stage.dropLast()))
+  }
   p.layout()
-  precondition(p.updateButton.isHidden)
+  precondition(p.updateButton == nil && button.superview == nil)
   let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try fm.createDirectory(at: folder, withIntermediateDirectories: false)
   defer { try? fm.removeItem(at: folder) }

@@ -274,7 +274,7 @@ extension Project {
   }
   func remember() {
     guard !path.isEmpty else { return }
-    if large { pageOffsets[path] = pendingLine ?? code.offset } else { pageOffsets[path] = nil }
+    if large { pageOffsets[path] = pendingPosition?.line ?? code.offset } else { pageOffsets[path] = nil }
     positions[path] = code.selectedRange()
     origins[path] = scroll.contentView.bounds.origin
   }
@@ -441,10 +441,7 @@ extension Project {
   func info() {
     if !footer.isHidden { statusMessage("") }
     guard !path.isEmpty else { return }
-    let pos = code.selectedRange().location
-    let i = code.line(pos)
-    let n = code.offset + i + 1
-    let caret = "\(n):\(pos-code.starts[i]+1)"
+    let caret = code.caretPosition.display
     if position.stringValue != caret { position.stringValue = caret }
     if large {
       ensureLargeViews()
@@ -554,7 +551,7 @@ extension Project {
     nextByte = 0
     firstByte = 0
     matchOffset = 0
-    pendingLine = pageOffsets[path]
+    pendingPosition = pageOffsets[path].map { LinePosition(line: $0, column: 0) }
     call("index", ["p": path, "id": id])
     page(0)
     progress()
@@ -571,9 +568,9 @@ extension Project {
     loading = r.row[2] as? Bool ?? false
     updateTimer()
     info()
-    if let n = pendingLine, n < lines || !loading {
-      pendingLine = nil
-      page(n)
+    if let target = pendingPosition, target.line < lines || !loading {
+      pendingPosition = nil
+      page(target.line, column: target.column)
     } else if following {
       page(lines - 32)
     }
@@ -583,7 +580,7 @@ extension Project {
     updateTimer()
     page(Int(slider.doubleValue * Double(max(0, lines - 1))))
   }
-  func page(_ n: Int, find: String = "", byte: Int = 0) {
+  func page(_ n: Int, column: Int = 0, find: String = "", byte: Int = 0) {
     pageToken += 1
     let token = pageToken
     let requested = min(max(0, n), max(0, lines - 1))
@@ -598,7 +595,7 @@ extension Project {
       s.code.offset = r.row.num(0)
       s.code.load(r.row.str(2), colorizeNow: false)
       s.scroll.contentView.scroll(to: .zero)
-      s.code.jump(0)
+      s.code.goTo(LinePosition(line: 0, column: column))
       if !find.isEmpty {
         let match = s.code.body.range(
           of: find, options: .backwards,

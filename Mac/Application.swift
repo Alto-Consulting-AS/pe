@@ -103,18 +103,15 @@ extension Project {
     case "~up": code.expand(false)
     case "~down": code.expand(true)
     case "@l":
-      if let v = ask("Go to line"), let n = Int(v) {
+      if let target = GoToLinePanel.prompt(at: code.caretPosition, over: win) {
+        win.makeFirstResponder(code)
         if large {
-          progress()
           following = false
-          if n > lines && loading {
-            pendingLine = n - 1
-            statusMessage("Waiting for line \(n)…")
-          } else {
-            page(n - 1)
-          }
+          pendingPosition = target
+          progress()
+          if pendingPosition != nil { statusMessage("Waiting for line \(target.line + 1)…") }
         } else {
-          code.jump(n - 1)
+          code.goTo(target)
         }
       }
     case "pgdown" where large: advancePage(32)

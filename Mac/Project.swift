@@ -52,13 +52,13 @@ final class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     commit = "", parent = "", limit = 250, busy = false, revision = "", gitToken = 0
   var annotated = Set<String>()
   var code: Code, scroll: NSScrollView
-  var nextByte = 0, firstByte = 0, seekGeneration = 0, matchOffset = 0, pendingLine: Int?
+  var nextByte = 0, firstByte = 0, seekGeneration = 0, matchOffset = 0, pendingPosition: LinePosition?
   var saved = "", dirty = false, large = false, id = "", lines = 1, following = false,
     loading = false, pageToken = 0, searchQuery = "", lastMatch = -1
   var positions = [String: NSRange](), origins = [String: NSPoint](), back = [String](),
     forward = [String](), recent = [String]()
   var difference: Difference?, finder: Finder?, timer: Timer?, closeRequested = false
-  let updateButton = Button("Update PE") { app.updates.install() }
+  private(set) var updateButton: UpdateButton?
   lazy var tail = Button("Follow") { [weak self] in
     guard let s = self else { return }
     s.following.toggle()
@@ -101,18 +101,13 @@ final class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     win.contentView = view
     if standalone { showTree = false }
     view.fillColor = edge
-    view.add(tree, heading, scroll, tabs, updateButton, statusBar, divider)
+    view.add(tree, heading, scroll, tabs, statusBar, divider)
     setupStatus()
     heading.fillColor = chrome
     heading.add(projectButton, changesButton, more, underline)
     underline.bg(accent)
     projectButton.toolTip = "Project  ⌘1"
     changesButton.toolTip = "Local Changes  ⌃9"
-    updateButton.image = symbolImage("arrow.down.circle", pointSize: 13)
-    updateButton.imagePosition = .imageLeading
-    updateButton.contentTintColor = srgbWhite
-    updateButton.bg(C(0x285fae))
-    updateButton.toolTip = "Download, verify and restart PE"
     tabs.documentView = tabView
     tabs.backgroundColor = EditorTab.strip
     tabView.fillColor = EditorTab.strip
@@ -350,14 +345,23 @@ final class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     logFilters.setTextSize(size)
   }
   func layoutUpdateButton(available: Bool, updating: String?, w: CGFloat, h: CGFloat, header: CGFloat) -> CGFloat {
-    updateButton.isHidden = !available && updating == nil
-    let reserved: CGFloat = updateButton.isHidden ? 0 : (updating == nil ? 122 : 148)
-    if !updateButton.isHidden {
-      updateButton.title = updating ?? "Update PE"
-      updateButton.isEnabled = updating == nil
-      let height = min(28, header - 6)
-      updateButton.place(w - reserved + 6, h - (header + height) / 2, reserved - 12, height)
+    guard available || updating != nil else {
+      updateButton?.removeFromSuperview()
+      updateButton = nil
+      return 0
     }
+    let button: UpdateButton
+    if let updateButton {
+      button = updateButton
+    } else {
+      button = UpdateButton("") { app.updates.install() }
+      button.bg(EditorTab.strip)
+      button.layer?.cornerRadius = 0
+      view.addSubview(button)
+      updateButton = button
+    }
+    let reserved = button.configure(progress: updating)
+    button.place(w - reserved, h - header, reserved, header)
     return reserved
   }
   func layout() {

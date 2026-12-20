@@ -64,7 +64,7 @@ Close the last project window to start with Recent Locations the next time you o
 | ⌘[ / ⌘] | Back or forward in file navigation |
 | ⌘F / ⌘R / ⌘G / ⇧⌘G | Find / replace / next / previous |
 | ⇧⌘F / ⇧⌘R | Find or replace in a directory. Choose any folder with Choose… |
-| ⌘L / ⌥↑ / ⌥↓ | Go to line / expand selection / shrink selection |
+| ⌘L / ⌥↑ / ⌥↓ | Go to line or column (`17`, `17:31`, `:31`) / expand selection / shrink selection |
 | ⌥⌘W / ⌥⌘F / ⌘/ | Wrap / fold enclosing block / line comment |
 
 Classes (⌘O), Files (⌃⌘O) and Actions (⇧⌘A or ⌘K) share one search window. Tab and Shift-Tab switch tabs and keep your query. With an empty query, Actions lists the last 10 distinct commands run from this tab first, most recent first. PE remembers the window size and position across projects for each display setup.
