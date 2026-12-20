@@ -296,7 +296,36 @@ precondition(restartItem.action == #selector(Application.restart) && restartItem
 let previousRepo = p.repo
 p.repo = p.root
 actionSearch.prepare(p,p.win)
-for q in ["Focus Text Filter", "git blame", "new branch", "filter by user", "git refresh", "⇧⌘A"] {
+do {
+  let sha = String(repeating: "a", count: 40)
+  let latest = try PERelease(sha: sha, channel: .latest)
+  precondition(latest.tag == "build-" + sha)
+  precondition((try? PERelease(sha: "bad", channel: .latest)) == nil)
+  precondition((try? PERelease(sha: sha, channel: .stable, stableTag: "v1.2.3")) != nil)
+  precondition((try? PERelease(sha: sha, channel: .stable, stableTag: "other")) == nil)
+  let gap = p.layoutUpdateButton(available: true, updating: nil, w: 800, h: 510, header: 32)
+  precondition(!p.updateButton.isHidden && p.updateButton.isEnabled)
+  precondition(p.updateButton.frame.minX >= 800 - gap && p.updateButton.frame.maxX <= 800)
+  _ = p.layoutUpdateButton(available: true, updating: "Downloading…", w: 800, h: 510, header: 32)
+  precondition(!p.updateButton.isEnabled)
+  p.layout()
+  precondition(p.updateButton.isHidden)
+  let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+  defer { try? fm.removeItem(at: folder) }
+  let installed = folder.appendingPathComponent("installed")
+  let staged = folder.appendingPathComponent("staged")
+  try fm.createDirectory(at: installed, withIntermediateDirectories: false)
+  try fm.createDirectory(at: staged, withIntermediateDirectories: false)
+  let original = installed.appendingPathComponent("old").path
+  fm.createFile(atPath: original, contents: nil)
+  try PERelease.swap(installed, staged)
+  precondition(!fm.fileExists(atPath: original))
+  try PERelease.swap(installed, staged)
+  precondition(fm.fileExists(atPath: original))
+  print("Update metadata, indicator and atomic replacement checks passed")
+}
+for q in ["check for updates", "Focus Text Filter", "git blame", "new branch", "filter by user", "git refresh", "⇧⌘A"] {
   actionSearch.query.stringValue = q
   actionSearch.update()
   precondition(!actionSearch.results.items.isEmpty, q)

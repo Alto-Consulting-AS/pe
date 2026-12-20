@@ -39,6 +39,7 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
   var positions = [String: NSRange](), origins = [String: NSPoint](), back = [String](),
     forward = [String](), recent = [String]()
   var difference: Difference?, finder: Finder?, timer: Timer?, closeRequested = false
+  let updateButton = Button("Update PE") { app.updates.install() }
   lazy var tail = Button("Follow") { [weak self] in
     guard let s = self else { return }
     s.following.toggle()
@@ -77,7 +78,7 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     if standalone { showTree = false }
     view.bg(edge)
     view.add(
-      tree, heading, scroll, tabs, statusBar, bar, log, files, messagePane,
+      tree, heading, scroll, tabs, updateButton, statusBar, bar, log, files, messagePane,
       divider, horizontal, loadMore)
     setupStatus()
     heading.bg(chrome)
@@ -108,6 +109,11 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     filter.target = self
     filter.action = #selector(textFilterChanged)
     filter.sendsSearchStringImmediately = true
+    updateButton.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
+    updateButton.imagePosition = .imageLeading
+    updateButton.contentTintColor = .white
+    updateButton.bg(C(0x285fae))
+    updateButton.toolTip = "Download, verify and restart PE"
     tabs.documentView = tabView
     tabs.backgroundColor = EditorTab.strip
     tabView.bg(EditorTab.strip)
@@ -233,6 +239,17 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     filterHint.font = .systemFont(ofSize: toolbarZoom.size)
     logFilters.setTextSize(size)
   }
+  func layoutUpdateButton(available: Bool, updating: String?, w: CGFloat, h: CGFloat, header: CGFloat) -> CGFloat {
+    updateButton.isHidden = !available && updating == nil
+    let reserved: CGFloat = updateButton.isHidden ? 0 : (updating == nil ? 122 : 148)
+    if !updateButton.isHidden {
+      updateButton.title = updating ?? "Update PE"
+      updateButton.isEnabled = updating == nil
+      let height = min(28, header - 6)
+      updateButton.place(w - reserved + 6, h - (header + height) / 2, reserved - 12, height)
+    }
+    return reserved
+  }
   func layout() {
     let w = view.bounds.width
     let h = view.bounds.height
@@ -272,7 +289,9 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     divider.place(l - grab / 2, y, grab, h - y)
     more.place(l - grab / 2 - 38, (header - 27) / 2, 36, 27)
     let oldTabWidth = tabs.bounds.width
-    tabs.place(l + 1, h - tabZoom.headerHeight, w - l - 1, tabZoom.headerHeight)
+    let reserved = layoutUpdateButton(available: app.updates.available != nil,
+                                      updating: app.updates.progress, w: w, h: h, header: header)
+    tabs.place(l + 1, h - header, w - l - 1 - reserved, header)
     if oldTabWidth != tabs.bounds.width,
       let selected = tabView.subviews.first(where: { $0.toolTip == path })
     {

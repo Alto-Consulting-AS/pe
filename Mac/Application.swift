@@ -172,6 +172,7 @@ extension Project {
   }
 }
 class Application: NSObject, NSApplicationDelegate {
+  let updates = Updates()
   lazy var layouts = WindowLayouts()
   var projects = [Project](), recent = UserDefaults.standard.stringArray(forKey: "recent") ?? [],
     shift: TimeInterval = 0
@@ -201,7 +202,7 @@ class Application: NSObject, NSApplicationDelegate {
     restartRequested = false
   }
 
-  private func scheduleRestart() throws {
+  private func scheduleRestart(_ destination: URL) throws {
     // Launch Services can otherwise send the open event back to the exiting process.
     let helper = Process()
     helper.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -210,7 +211,7 @@ class Application: NSObject, NSApplicationDelegate {
       """
       while kill -0 "$1" 2>/dev/null; do sleep 0.1; done
       exec /usr/bin/open "$2"
-      """, "PE-restart", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath,
+      """, "PE-restart", String(ProcessInfo.processInfo.processIdentifier), destination.path,
     ]
     helper.standardInput = FileHandle.nullDevice
     helper.standardOutput = FileHandle.nullDevice
@@ -229,6 +230,7 @@ class Application: NSObject, NSApplicationDelegate {
       CTFontManagerRegisterFontsForURL(font.url as CFURL, .process, nil)
     }
     menus()
+    updates.start()
     let support = NSHomeDirectory() + "/Library/Application Support/"
     let config = support + "PE/keybindings.json"
     if let d = fm.contents(atPath: config)
@@ -344,7 +346,8 @@ class Application: NSObject, NSApplicationDelegate {
     visiblePalette?.saveLayout()
     if restartRequested {
       do {
-        try scheduleRestart()
+        let destination = Bundle.main.bundleURL
+        try updates.restart(at: destination) { try scheduleRestart(destination) }
       } catch {
         quitting = false
         alert("Could not restart PE. " + error.localizedDescription)
@@ -480,6 +483,7 @@ class Application: NSObject, NSApplicationDelegate {
     appMenu.addItem(
       withTitle: "About PE", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
       keyEquivalent: "")
+    updates.addMenu(to: appMenu)
     appMenu.addItem(.separator())
     appMenu.addItem(
       withTitle: "Hide PE", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")

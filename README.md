@@ -21,6 +21,14 @@ gh attestation verify PE.dmg --repo Alto-Consulting-AS/pe \
 
 This checks the GitHub Actions origin of the disk image. For a stable version, use its tag in the download command and `refs/tags/vX.Y.Z` as the source ref. The maintainer publishes stable releases by pushing a `vX.Y.Z` tag on a commit from `main`. Pull requests are disabled.
 
+## Updating PE
+
+PE defaults to **Latest** and checks GitHub in the background at startup and every four hours. Select **PE → Update Channel → Stable** for tagged releases only. Switching channels never downgrades a newer installation.
+
+Use **⌘⇧A → Check for Updates** to check immediately. When a build is available, click **Update PE** at the right of the tab bar. PE downloads the DMG, verifies the GitHub workflow, source revision, and app signature, then saves your work and restarts with the same projects. If saving fails or a Git commit or replacement is in progress, retry when ready. The previous copy is accessible from **PE → Show Previous Version in Finder**.
+
+Updates require an authenticated GitHub CLI (`gh auth login`) in `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`. Install PE.app in a writable Applications folder before updating. Background checks are silent. A manual check displays any setup or network errors.
+
 ## Open a project
 
 Open `~/Applications/PE.app`, use Finder's Open With menu, or run `pe .` from Terminal. Use ⌥⌘O to pick another folder. Each project has its own window. Press ⌘Q to close the front window. Other project windows stay open. The `de .`, `editor .` and `dedit .` launchers also work. On the last project, ⌘Q saves the session and quits PE.
