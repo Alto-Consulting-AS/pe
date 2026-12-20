@@ -23,6 +23,8 @@ This checks the GitHub Actions origin of the disk image. For a stable version, u
 
 ## Updating PE
 
+Release builds use `YYYY.MM.N`, where the year and month come from the GitHub Actions run's UTC creation date and `N` is the Publish PE run number. For example, run 5 in December 2026 is `2026.12.5`. Commits packaged in one run share a version. PE uses the exact commit for update comparisons and verification.
+
 PE defaults to **Latest** and checks GitHub in the background at startup and every four hours. Select **PE → Update Channel → Stable** for tagged releases only. Switching channels never downgrades a newer installation.
 
 Use **⌘⇧A → Check for Updates** to check immediately. When a build is available, click **Update PE** at the right of the tab bar. PE downloads the DMG, verifies the GitHub workflow, source revision, and app signature, then saves your work and restarts with the same projects. If saving fails or a Git commit or replacement is in progress, retry when ready. The previous copy is accessible from **PE → Show Previous Version in Finder**.

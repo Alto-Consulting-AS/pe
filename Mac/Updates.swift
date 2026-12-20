@@ -5,13 +5,68 @@ struct UpdateError: LocalizedError {
   init(_ message: String) { errorDescription = message }
 }
 
+// A running build may have moved with its checkout, or be on a read-only DMG.
+// Never replace an unrelated app or a different installation that changed mid-download.
+struct PEInstallation {
+  let url: URL
+  let inode: UInt64
+  let commit: String?
+
+  init?(_ url: URL) {
+    guard url.lastPathComponent == "PE.app",
+      let attrs = try? fm.attributesOfItem(atPath: url.path),
+      attrs[.type] as? FileAttributeType == .typeDirectory,
+      let number = attrs[.systemFileNumber] as? NSNumber,
+      fm.isWritableFile(atPath: url.deletingLastPathComponent().path),
+      fm.isExecutableFile(atPath: url.appendingPathComponent("Contents/MacOS/PE").path),
+      let data = try? Data(contentsOf: url.appendingPathComponent("Contents/Info.plist")),
+      let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+      info["CFBundleIdentifier"] as? String == "local.dpe.Editor",
+      info["CFBundleExecutable"] as? String == "PE"
+    else { return nil }
+    self.url = url
+    inode = number.uint64Value
+    commit = info["PECommit"] as? String
+  }
+
+  static func resolve(launch: URL, current: String?,
+                      home: URL = fm.homeDirectoryForCurrentUser,
+                      system: URL = URL(fileURLWithPath: "/Applications")) throws -> PEInstallation {
+    let personal = home.appendingPathComponent("Applications/PE.app")
+    let shared = system.appendingPathComponent("PE.app")
+    let candidates = launch.standardizedFileURL.path == shared.path ? [shared, personal] : [personal, shared]
+    for url in candidates {
+      guard let target = PEInstallation(url) else { continue }
+      if let current, let installed = target.commit, current != installed {
+        throw UpdateError("Another PE build is installed at " + url.path + ". Open that copy to check for updates.")
+      }
+      return target
+    }
+    throw UpdateError("No writable PE installation found. Install PE.app in ~/Applications and open it there.")
+  }
+
+  func validate() throws {
+    guard let found = PEInstallation(url), found.inode == inode, found.commit == commit else {
+      throw UpdateError("PE changed during the download. Reopen the installed copy and check again.")
+    }
+  }
+}
+
 struct PERelease: Equatable {
   static let repo = "Alto-Consulting-AS/pe"
   enum Channel: String { case latest = "Latest", stable = "Stable" }
   let sha: String
   let tag: String
   let channel: Channel
-  var label: String { channel == .latest ? String(sha.prefix(8)) : tag }
+  private var version: String?
+  var label: String { version ?? (channel == .latest ? "development build" : tag) }
+
+  static func version(in title: String) -> String? {
+    guard let range = title.range(
+      of: #"(?<=^PE )[0-9]{4}\.(0[1-9]|1[0-2])\.[1-9][0-9]*(?= |$)"#, options: .regularExpression)
+    else { return nil }
+    return String(title[range])
+  }
 
   init(sha: String, channel: Channel, stableTag: String = "") throws {
     guard sha.count == 40, sha.allSatisfy({ $0.isASCII && $0.isHexDigit }),
@@ -67,12 +122,22 @@ struct PERelease: Equatable {
     let sha = channel == .latest
       ? try gh(["api", api + "/git/ref/tags/latest-build", "--jq", ".object.sha"])
       : try gh(["api", api + "/commits/" + tag, "--jq", ".sha"])
-    let candidate = try PERelease(sha: sha, channel: channel, stableTag: tag)
+    var candidate = try PERelease(sha: sha, channel: channel, stableTag: tag)
     guard current != sha else { return nil }
     if !current.isEmpty {
       let comparison = try gh(["api", api + "/compare/" + current + "..." + sha + "?per_page=1",
                                "--jq", ".status"])
       guard comparison == "ahead" else { return nil }
+    }
+    let name = try gh(["api", api + "/releases/tags/" + candidate.tag, "--jq", ".name"])
+    candidate.version = version(in: name)
+    if candidate.version == nil {
+      // Releases published before PE included the run number in its title.
+      let route = api + "/actions/workflows/release.yml/runs?head_sha=" + sha + "&status=success&per_page=1"
+      if let value = try? gh(["api", route, "--jq",
+          #".workflow_runs[0] | .created_at[0:7] + "-" + (.run_number | tostring)"#]) {
+        candidate.version = version(in: "PE " + value.replacingOccurrences(of: "-", with: "."))
+      }
     }
     return candidate
   }
@@ -132,6 +197,19 @@ final class Updates: NSObject {
   private(set) var available: PERelease?
   private(set) var progress: String?
   private var staged: URL?
+  private var installation: PEInstallation?
+
+  func restartDestination() throws -> URL {
+    if let installation {
+      try installation.validate()
+      return installation.url
+    }
+    let launch = Bundle.main.bundleURL
+    if fm.isExecutableFile(atPath: launch.appendingPathComponent("Contents/MacOS/PE").path) {
+      return launch
+    }
+    return try PEInstallation.resolve(launch: launch, current: nil).url
+  }
   private let channels = NSMenu(title: "Update Channel")
   private var timer: Timer?
 
@@ -222,20 +300,25 @@ final class Updates: NSObject {
     guard let release = available, progress == nil, !app.quitting else { return }
     progress = "Downloading…"
     refresh()
-    let destination = Bundle.main.bundleURL
+    let launch = Bundle.main.bundleURL
+    let current = Bundle.main.object(forInfoDictionaryKey: "PECommit") as? String
     DispatchQueue.global(qos: .utility).async {
       let result = Result {
-        try release.stage(for: destination) { status in
+        let installation = try PEInstallation.resolve(launch: launch, current: current)
+        let staged = try release.stage(for: installation.url) { status in
           DispatchQueue.main.async { self.progress = status; self.refresh() }
         }
+        return (installation, staged)
       }
       DispatchQueue.main.async {
         switch result {
-        case .success(let url):
+        case .success(let (installation, url)):
+          self.installation = installation
           self.staged = url
           self.progress = "Restarting…"
           self.refresh()
           app.restart()
+          self.installation = nil
           if !app.quitting && self.staged != nil {
             try? fm.removeItem(at: url.deletingLastPathComponent())
             self.staged = nil

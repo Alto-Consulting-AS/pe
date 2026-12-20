@@ -346,7 +346,7 @@ class Application: NSObject, NSApplicationDelegate {
     visiblePalette?.saveLayout()
     if restartRequested {
       do {
-        let destination = Bundle.main.bundleURL
+        let destination = try updates.restartDestination()
         try updates.restart(at: destination) { try scheduleRestart(destination) }
       } catch {
         quitting = false

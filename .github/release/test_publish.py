@@ -6,6 +6,10 @@ import publish as pe
 
 
 class Releases(unittest.TestCase):
+    def test_version(self):
+        self.assertEqual(pe.build_version("2026-12-20T16:51:28Z", "5"), "2026.12.5")
+        self.assertEqual(pe.build_version("2027-01-01T00:00:00Z", "1234"), "2027.01.1234")
+
     def test_retention(self):
         commits = [f"{n:040x}" for n in range(106)]
         builds = [dict(tag_name="build-" + sha, prerelease=True, draft=False,

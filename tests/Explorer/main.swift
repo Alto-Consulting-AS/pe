@@ -300,6 +300,9 @@ do {
   let sha = String(repeating: "a", count: 40)
   let latest = try PERelease(sha: sha, channel: .latest)
   precondition(latest.tag == "build-" + sha)
+  precondition(PERelease.version(in: "PE 2026.12.5") == "2026.12.5")
+  precondition(PERelease.version(in: "PE 2027.01.1234 (v1.0.0)") == "2027.01.1234")
+  precondition(PERelease.version(in: "PE build b9ab5b03") == nil)
   precondition((try? PERelease(sha: "bad", channel: .latest)) == nil)
   precondition((try? PERelease(sha: sha, channel: .stable, stableTag: "v1.2.3")) != nil)
   precondition((try? PERelease(sha: sha, channel: .stable, stableTag: "other")) == nil)
@@ -313,6 +316,32 @@ do {
   let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try fm.createDirectory(at: folder, withIntermediateDirectories: false)
   defer { try? fm.removeItem(at: folder) }
+  // The original checkout moved while the build was running.
+  let missing = folder.appendingPathComponent("old/build/PE.app")
+  let personal = folder.appendingPathComponent("Applications/PE.app")
+  let shared = folder.appendingPathComponent("system")
+  let executable = personal.appendingPathComponent("Contents/MacOS/PE")
+  try fm.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try Data().write(to: executable)
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+  let plist = personal.appendingPathComponent("Contents/Info.plist")
+  func metadata(_ id: String) throws {
+    try PropertyListSerialization.data(fromPropertyList: [
+      "CFBundleIdentifier": id, "CFBundleExecutable": "PE", "PECommit": sha
+    ], format: .xml, options: 0).write(to: plist)
+  }
+  try metadata("different.app")
+  precondition((try? PEInstallation.resolve(launch: missing, current: sha, home: folder, system: shared)) == nil)
+  try metadata("local.dpe.Editor")
+  let target = try PEInstallation.resolve(launch: missing, current: sha, home: folder, system: shared)
+  precondition(target.url.path == personal.path)
+  try target.validate()
+  precondition((try? PEInstallation.resolve(launch: missing, current: "changed", home: folder, system: shared)) == nil)
+  let moved = folder.appendingPathComponent("moved.app")
+  try fm.moveItem(at: personal, to: moved)
+  try fm.createSymbolicLink(at: personal, withDestinationURL: moved)
+  precondition(PEInstallation(personal) == nil)
+  precondition((try? target.validate()) == nil)
   let installed = folder.appendingPathComponent("installed")
   let staged = folder.appendingPathComponent("staged")
   try fm.createDirectory(at: installed, withIntermediateDirectories: false)

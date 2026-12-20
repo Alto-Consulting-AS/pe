@@ -1,4 +1,5 @@
 """Publish per-commit builds and maintain a rolling download without touching stable releases."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,12 @@ def api(route, *args):
     return json.loads(run("gh", "api", f"{REPO}/{route}", *args))
 
 
+def build_version(created_at, number):
+    # GitHub records created_at in UTC. A rerun keeps the original date and number.
+    created = datetime.strptime(created_at, "%Y-%m-%dT%H:%M:%SZ")
+    return f"{created:%Y.%m}.{int(number)}"
+
+
 def plan():
     ref = os.environ["GITHUB_REF"]
     head = run("git", "rev-parse", "HEAD")
@@ -40,7 +47,10 @@ def plan():
         entries = [(head, ref.split("/")[-1])]
     PLAN.parent.mkdir(exist_ok=True)
     PLAN.write_text("".join(f"{sha} {tag}\n" for sha, tag in entries))
+    workflow = api("actions/runs/" + os.environ["GITHUB_RUN_ID"])
+    version = build_version(workflow["created_at"], os.environ["GITHUB_RUN_NUMBER"])
     with open(os.environ["GITHUB_ENV"], "a") as env:
+        print("PE_VERSION=" + version, file=env)
         print("BUILD_PE=" + ("yes" if entries else "no"), file=env)
 
 
@@ -98,9 +108,10 @@ def publish():
                 api("git/refs", "-f", "ref=refs/tags/" + tag, "-f", "sha=" + sha)
             if api("git/ref/tags/" + tag)["object"]["sha"] != sha:
                 raise SystemExit(f"Unexpected target for {tag}")
-        flags = (["--verify-tag", "--generate-notes", "--title", "PE " + tag] if stable else
+        title = "PE " + os.environ["PE_VERSION"]
+        flags = (["--verify-tag", "--generate-notes", "--title", f"{title} ({tag})"] if stable else
                  ["--verify-tag", "--prerelease", "--latest=false",
-                  "--title", "PE build " + sha[:12], "--notes", f"{MARK}\nBuilt from {sha}."])
+                  "--title", title, "--notes", f"{MARK}\nBuilt from {sha}."])
         print(run("gh", "release", "create", tag, str(OUTPUT / tag / "PE.dmg"), *flags))
     if os.environ["GITHUB_REF"] != "refs/heads/main":
         return

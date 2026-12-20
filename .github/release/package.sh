@@ -27,9 +27,12 @@ while read -r sha tag <&3; do
     plist="$app/Contents/Info.plist"
     plutil -insert PECommit -string "$sha" "$plist"
     plutil -insert PERelease -string "$tag" "$plist"
-    plutil -replace CFBundleVersion -string "$(git rev-list --count HEAD)" "$plist"
-    if [[ $tag == v* ]]; then
-      plutil -replace CFBundleShortVersionString -string "${tag#v}" "$plist"
+    plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" "$plist"
+    if [[ $PE_VERSION =~ ^[0-9]{4}\.(0[1-9]|1[0-2])\.$GITHUB_RUN_NUMBER$ ]]; then
+      plutil -replace CFBundleShortVersionString -string "$PE_VERSION" "$plist"
+    else
+      echo "Invalid PE version for run $GITHUB_RUN_NUMBER" >&2
+      exit 1
     fi
     iconutil -c icns build/Icon.iconset -o "$app/Contents/Resources/Icon.icns"
     exe="$app/Contents/MacOS/PE"
