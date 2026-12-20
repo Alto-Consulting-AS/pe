@@ -98,12 +98,7 @@ func symbolImage(
 ) -> NSImage? {
   let key = SymbolKey(name: name, pointSize: pointSize, weight: weight.rawValue, tint: tint)
   if let cached = symbolCache[key] { return cached }
-  guard let baseImage = NSImage(systemSymbolName: name, accessibilityDescription: nil) else {
-    return nil
-  }
-  var config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
-  if let tint { config = config.applying(.init(paletteColors: [tint])) }
-  let result = baseImage.withSymbolConfiguration(config) ?? baseImage
+  let result = drawAppIcon(name, pointSize: pointSize, weight: weight, tint: tint)
   symbolCache[key] = result
   return result
 }
@@ -295,8 +290,9 @@ func label(_ text: String = "", _ color: C = muted) -> NSTextField {
 func makeWindow(_ title: String, _ w: CGFloat, _ h: CGFloat) -> NSWindow {
   let win = NSWindow(
     contentRect: R(x: 0, y: 0, width: w, height: h),
-    styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+    styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: true)
   win.title = title
+  win.colorSpace = .sRGB
   win.backgroundColor = chrome
   win.isReleasedWhenClosed = false
   win.center()

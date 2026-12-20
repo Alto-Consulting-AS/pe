@@ -1,6 +1,9 @@
 import Cocoa
 
 let palette = [ink, C(0x7d8794), C(0x90b77c), C(0x78b5da), C(0xee985a), C(0xe2c17a), C(0xb59bce)]
+private let paletteAttrs: [[NSAttributedString.Key: Any]] = palette.map { [.foregroundColor: $0] }
+private let diffInkAttrs: [[NSAttributedString.Key: Any]] = diffInk.map { [.foregroundColor: $0] }
+private let emptyAttrs: [NSAttributedString.Key: Any] = [:]
 @_silgen_name("editor_tokens") private func scanTokens(
   _ input: UnsafePointer<UInt8>, _ length: Int, _ output: UnsafeMutablePointer<UInt32>,
   _ capacity: Int
@@ -304,8 +307,8 @@ final class Code: NSTextView, NSTextStorageDelegate {
     let region = NSRange(location: start, length: end - start)
     // Clear styling outside the moving window so long scrolls do not accumulate tokens.
     if let previous = lastRange, previous.location < body.length {
-      lm.removeTemporaryAttribute(
-        .foregroundColor,
+      lm.setTemporaryAttributes(
+        emptyAttrs,
         forCharacterRange: NSIntersectionRange(previous, NSRange(location: 0, length: body.length)))
     }
     lastRange = region
@@ -318,14 +321,13 @@ final class Code: NSTextView, NSTextStorageDelegate {
         scanTokens(bytes.baseAddress!, bytes.count, dest.baseAddress!, dest.count)
       }
     }
-    let colors = inDiff ? diffInk : palette
+    let attrs = inDiff ? diffInkAttrs : paletteAttrs
     let length = body.length
     let start = region.location
     for i in stride(from: 0, to: count, by: 3) {
       let span = NSRange(location: start + Int(Self.scratch[i]), length: Int(Self.scratch[i + 1]))
       if NSMaxRange(span) <= length {
-        lm.addTemporaryAttribute(
-          .foregroundColor, value: colors[Int(Self.scratch[i + 2])], forCharacterRange: span)
+        lm.setTemporaryAttributes(attrs[Int(Self.scratch[i + 2])], forCharacterRange: span)
       }
     }
   }
@@ -359,7 +361,7 @@ final class Code: NSTextView, NSTextStorageDelegate {
       }
       if hasBlockChar { return false }
     }
-    lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: region)
+    lm.setTemporaryAttributes(emptyAttrs, forCharacterRange: region)
     if len > 0 { applyTokens(in: region, layoutManager: lm) }
     return true
   }
@@ -381,8 +383,8 @@ final class Code: NSTextView, NSTextStorageDelegate {
       return
     }
     if let old = lastRange, old.location < body.length {
-      layoutManager?.removeTemporaryAttribute(
-        .foregroundColor,
+      layoutManager?.setTemporaryAttributes(
+        emptyAttrs,
         forCharacterRange: NSIntersectionRange(old, NSRange(location: 0, length: body.length)))
     }
     lastRange = nil
