@@ -182,7 +182,7 @@ final class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
           if s.mode == "History" && !s.path.isEmpty { s.history = s.path.rel(p) }
           s.getLog()
         }
-        s.changesPanel?.reload()
+        if s.showTree && s.showChanges { s.changesPanel?.reload() }
         s.refreshGit()
         s.markers()
       }

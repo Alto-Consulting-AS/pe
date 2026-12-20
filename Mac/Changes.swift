@@ -47,9 +47,56 @@ final class ChangeNode {
   }
 }
 
-final class ChangeCheck: NSButton {
+// Pure sRGB custom checkbox: avoids macOS 27 NSButton(.switch) pulling in
+// CoreUI/AttributeGraph nodes and extra permanent ColorSync LUTs on Changes open.
+final class ChangeCheck: NSView {
+  private static let checkedFill = C(0x2d6fd6)
+  private static let disabledFill = C(0x3a4350)
+  private static let borderOff = C(0x6e7681)
+  private static let borderDisabled = C(0x4b515a)
+  var state: NSControl.StateValue = .off { didSet { if state != oldValue { needsDisplay = true } } }
+  var isEnabled = true { didSet { if isEnabled != oldValue { needsDisplay = true } } }
   var toggle: (() -> Void)?
-  @objc func clickCheck() { toggle?() }
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    setAccessibilityRole(.checkBox)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  override func mouseDown(with event: NSEvent) {
+    guard isEnabled else { return }
+    toggle?()
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    let box = NSRect(x: 2, y: 2, width: 14, height: 14)
+    let path = NSBezierPath(roundedRect: box, xRadius: 3.2, yRadius: 3.2)
+    if state == .off {
+      base.setFill()
+      path.fill()
+      (isEnabled ? Self.borderOff : Self.borderDisabled).setStroke()
+      path.lineWidth = 1.15
+      path.stroke()
+      return
+    }
+    (isEnabled ? Self.checkedFill : Self.disabledFill).setFill()
+    path.fill()
+    let mark = NSBezierPath()
+    mark.lineWidth = 1.7
+    mark.lineCapStyle = .round
+    mark.lineJoinStyle = .round
+    if state == .on {
+      mark.move(to: NSPoint(x: 5.2, y: 9.1))
+      mark.line(to: NSPoint(x: 7.7, y: 6.2))
+      mark.line(to: NSPoint(x: 12.8, y: 12.0))
+    } else {
+      mark.move(to: NSPoint(x: 5.5, y: 9.0))
+      mark.line(to: NSPoint(x: 12.5, y: 9.0))
+    }
+    (isEnabled ? srgbWhite : muted).setStroke()
+    mark.stroke()
+  }
 }
 
 private final class ChangeCell: NSTableCellView {
@@ -65,12 +112,6 @@ private final class ChangeCell: NSTableCellView {
   override init(frame: NSRect) {
     super.init(frame: frame)
     identifier = Self.reuseID
-    check.setButtonType(.switch)
-    check.title = ""
-    check.controlSize = .small
-    check.allowsMixedState = true
-    check.target = check
-    check.action = #selector(ChangeCheck.clickCheck)
     count.alignment = .right
     add(arrow, check, icon, name, count)
   }
@@ -172,13 +213,19 @@ final class Changes: Surface, NSTextViewDelegate {
     message.isRichText = false
     message.isAutomaticQuoteSubstitutionEnabled = false
     message.isAutomaticDashSubstitutionEnabled = false
-    message.font = .systemFont(ofSize: 13)
+    message.isAutomaticTextReplacementEnabled = false
+    message.isAutomaticSpellingCorrectionEnabled = false
+    message.isContinuousSpellCheckingEnabled = false
+    message.isAutomaticLinkDetectionEnabled = false
+    message.layoutManager?.backgroundLayoutEnabled = false
+    message.font = uiFont(13)
     message.textColor = ink
     message.insertionPointColor = ink
     message.textContainerInset = NSSize(width: 6, height: 7)
     message.autoresizingMask = [.width]
     message.isVerticallyResizable = true
     message.allowsUndo = true
+    message.undoManager?.levelsOfUndo = 50
     message.delegate = self
     commit.toolTip = "Commit checked files, including all edits in each file"
     add(refresh, fold, hint, list, title, box, commit, feedback)
