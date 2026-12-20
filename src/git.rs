@@ -336,7 +336,7 @@ fn display_line<'a>(lines: &[&'a str], number: usize) -> std::borrow::Cow<'a, st
         format!("{t} ⏎̸").into()
     }
 }
-fn diff(old: String, new: Option<String>, ignore: bool, fold: bool) -> Result<Value, String> {
+fn diff(old: String, new: Option<String>, ignore: bool, fold: bool, share_equal: bool) -> Result<Value, String> {
     let a = old.as_str();
     let b = new.as_deref().unwrap_or(a);
     let left_count = memchr::memchr_iter(b'\n', a.as_bytes()).count();
@@ -361,12 +361,18 @@ fn diff(old: String, new: Option<String>, ignore: bool, fold: bool) -> Result<Va
         } else {
             json!([[0, left_count, 1, 1]])
         };
-        let right = new.unwrap_or_else(|| old.clone());
+        // The native bridge can reuse the left Swift string for both panes.
+        // Other callers still receive two complete snapshots.
+        let right = if share_equal {
+            Value::Null
+        } else {
+            Value::String(new.unwrap_or_else(|| old.clone()))
+        };
         return Ok(Value::Array(vec![
             runs,
             json!([]),
             Value::Array(vec![old.into(), json!([])]),
-            Value::Array(vec![right.into(), json!([])]),
+            Value::Array(vec![right, json!([])]),
         ]));
     }
     fn lines(text: &str, breaks: usize) -> Vec<&str> {
@@ -934,7 +940,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
         "diff" => {
             let left = s(a, "left");
             let (old, new) = diff_snapshots(p, left, rev, f)?;
-            diff(old, new, a["ignore"] == true, a["fold"] == true)
+            diff(old, new, a["ignore"] == true, a["fold"] == true, a["shareEqual"] == true)
         }
         "markers" => {
             let t = g(&[
@@ -966,7 +972,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     fn diff(a: &str, b: &str, ignore: bool, fold: bool) -> Result<Value, String> {
-        super::diff(a.into(), Some(b.into()), ignore, fold)
+        super::diff(a.into(), Some(b.into()), ignore, fold, false)
     }
     #[test]
     fn changes() {
@@ -980,6 +986,18 @@ mod tests {
     }
 
     #[test]
+    fn share_only_exact_matches() {
+        let text = "test 🦀\n";
+        for other in [None, Some(text.to_owned())] {
+            let d = super::diff(text.into(), other, false, false, true).unwrap();
+            assert_eq!(d[2][0], text);
+            assert!(d[3][0].is_null());
+        }
+        let d = super::diff(text.into(), Some("  test 🦀\n".into()), true, false, true).unwrap();
+        assert_eq!(d[3][0], "  test 🦀\n");
+    }
+
+    #[test]
     fn snapshot_reuse_matches_rendered_lines() {
         let old = "first\n🦀 old\nkeep\n";
         let new = "first\n🦀 new\nextra\nkeep\n";
@@ -988,14 +1006,14 @@ mod tests {
         assert_eq!(result[2][1], json!([[1, 3, 3]]));
         assert_eq!(result[3][0], new);
         for t in ["", "a\n", "a\r\n", "a", "x\r\ny"] {
-            let same = super::diff(t.into(), None, false, false).unwrap();
+            let same = super::diff(t.into(), None, false, false, false).unwrap();
             assert_eq!(same, diff(t, t, true, true).unwrap());
         }
         assert_eq!(diff("a\r\n", "a\n", false, false).unwrap()[2][0], "a\n");
         let ignored = diff("  a\n", "a\n", true, false).unwrap();
         assert_eq!(ignored[2][0], "  a\n");
         assert_eq!(ignored[3][0], "a\n");
-        assert!(super::diff("x\n".repeat(50_001), None, false, false).is_err());
+        assert!(super::diff("x\n".repeat(50_001), None, false, false, false).is_err());
     }
 
     #[test]

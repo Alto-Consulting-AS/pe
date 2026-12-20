@@ -141,3 +141,8 @@ bench("jump end", 1) { _ in
 bench("jump across", 8) { i in
   code.jump([0, 23000, 5000, 29500, 14000, 300, 20000, 10000][i])
 }
+
+// Report both the last interaction and the natural idle footprint. Keep the
+// document open and let normal AppKit and allocator cleanup run without forcing it.
+RunLoop.current.run(until: Date().addingTimeInterval(3))
+memory("idle with document")

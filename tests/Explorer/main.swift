@@ -61,6 +61,20 @@ defer { try? fm.removeItem(at: root) }
 for file in ["src/nested/a.rs", "src/main.swift", "README.md"] {
   try "let abc = 2".write(to: root.appendingPathComponent(file), atomically: true, encoding: .utf8)
 }
+do {
+  let sample = root.appendingPathComponent("snapshot.rs")
+  defer { try? fm.removeItem(at: sample) }
+  for text in ["", "fn test() {}\n", "🦀\n"] {
+    try text.write(to: sample, atomically: true, encoding: .utf8)
+    let reply = call("diff", ["p": root.path, "file": sample.lastPathComponent,
+                              "left": "local", "rev": "local"])
+    precondition(reply.error.isEmpty && reply.row.count == 4)
+    for side in [2, 3] {
+      let pane = reply.row[side] as! Row
+      precondition(pane.first as? String == text && pane.rows(1).isEmpty)
+    }
+  }
+}
 let p = Project(root.resolvingSymlinksInPath().path)
 defer { p.timer?.invalidate() }
 func navigate(_ key: String, _ name: String) {

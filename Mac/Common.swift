@@ -167,6 +167,7 @@ struct Reply {
   do {
     var a = args
     a["op"] = op
+    if op == "diff" { a["shareEqual"] = true }
     let data = try JSONSerialization.data(withJSONObject: a)
     let sideCount = op == "diff" ? 2 : (op == "preview" || op == "page") ? 1 : 0
     var sides = [UnsafeMutablePointer<CChar>?](repeating: nil, count: sideCount)
@@ -190,6 +191,10 @@ struct Reply {
           side[0] = String(cString: text)
           row[i + 2] = side
         }
+      }
+      if sides[1] == nil, sides[0] != nil, row.count >= 4,
+        (row[3] as? Row)?.first is NSNull {
+        row[3] = row[2]
       }
       return Reply(value: row)
     }
