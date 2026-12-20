@@ -2,6 +2,25 @@
 
 A small macOS editor for reviewing local Git repositories. The Rust library handles indexing, text scanning, syntax tokens, search, history and diff computation. Swift and AppKit provide native text editing and windows. There is no language server. PE uses the Git command line for history, diffs and local commits.
 
+## Downloads
+
+- [Latest development build](https://github.com/Alto-Consulting-AS/pe/releases/download/latest-build/PE.dmg) follows the most recently published revision of `main`.
+- [Latest stable release](https://github.com/Alto-Consulting-AS/pe/releases/latest/download/PE.dmg) becomes available after the first stable tag.
+- [Release history](https://github.com/Alto-Consulting-AS/pe/releases) includes the last 100 automated builds and all stable versions.
+
+The universal disk image targets macOS 15 or newer on Apple silicon and Intel. PE is ad-hoc signed. macOS may block opening a downloaded copy because it has no Apple Developer ID signature or notarization. You can also build from source using the instructions below.
+
+To download and verify a development build with an authenticated GitHub CLI, run these commands in an empty directory.
+
+```sh
+gh release download latest-build --repo Alto-Consulting-AS/pe --pattern PE.dmg
+gh attestation verify PE.dmg --repo Alto-Consulting-AS/pe \
+  --signer-workflow Alto-Consulting-AS/pe/.github/workflows/release.yml \
+  --source-ref refs/heads/main --deny-self-hosted-runners
+```
+
+This checks the GitHub Actions origin of the disk image. For a stable version, use its tag in the download command and `refs/tags/vX.Y.Z` as the source ref. The maintainer publishes stable releases by pushing a `vX.Y.Z` tag on a commit from `main`. Pull requests are disabled.
+
 ## Open a project
 
 Open `~/Applications/PE.app`, use Finder's Open With menu, or run `pe .` from Terminal. Use ⌥⌘O to pick another folder. Each project has its own window. Press ⌘Q to close the front window. Other project windows stay open. The `de .`, `editor .` and `dedit .` launchers also work. On the last project, ⌘Q saves the session and quits PE.

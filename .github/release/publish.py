@@ -31,6 +31,11 @@ def plan():
         if before and before != "0" * 40:
             commits = run("git", "rev-list", "--topo-order", "--reverse",
                           f"{before}..{head}").splitlines()
+            # Retry a missed previous tip after a failed or cancelled push.
+            if (run("git", "ls-tree", "--name-only", before, ".github/workflows/release.yml")
+                    and not run("git", "tag", "--list", "build-" + before)
+                    and subprocess.run(["git", "merge-base", "--is-ancestor", before, head]).returncode == 0):
+                commits.insert(0, before)
         entries = [(sha, "build-" + sha) for sha in commits]
     else:
         if not re.fullmatch(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+", ref):

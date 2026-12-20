@@ -35,7 +35,8 @@ while read -r sha tag <&3; do
     done
     exe="$app/Contents/MacOS/PE"
     lipo -create build/arm64 build/x86_64 -output "$exe"
-    lipo -verify_arch arm64 x86_64 "$exe"
+    archs=" $(lipo -archs "$exe") "
+    [[ "$archs" == *" arm64 "* && "$archs" == *" x86_64 "* ]]
     codesign --force --sign - "$app"
     codesign --verify --strict "$app"
     ln -s /Applications build/image/Applications
