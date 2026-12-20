@@ -234,15 +234,13 @@ class Surface: NSView {
   var fillColor: C? {
     didSet {
       guard fillColor != oldValue else { return }
+      if fillColor != nil { wantsLayer = true }
       needsDisplay = true
     }
   }
-  override var isOpaque: Bool { fillColor != nil && fillColor!.alphaComponent >= 1 }
-  override func draw(_ dirtyRect: NSRect) {
-    if let fillColor {
-      fillColor.setFill()
-      dirtyRect.fill()
-    }
+  override var wantsUpdateLayer: Bool { true }
+  override func updateLayer() {
+    layer?.backgroundColor = fillColor?.cgColor
   }
   override func layout() {
     super.layout()

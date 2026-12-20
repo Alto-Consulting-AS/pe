@@ -37,13 +37,19 @@ func drawAppIcon(_ name: String, pointSize: CGFloat, weight: NSFont.Weight, tint
       let font = uiFont(s * 0.56, .bold)
       let attrs: [NSAttributedString.Key: Any] = [
         .font: font,
-        .foregroundColor: filled ? base : color,
+        .foregroundColor: filled ? NSColor.white : color,
       ]
       let str = letter as NSString
       let sz = str.size(withAttributes: attrs)
-      str.draw(
-        at: NSPoint(x: (s - sz.width) / 2, y: (s - sz.height) / 2),
-        withAttributes: attrs)
+      let pt = NSPoint(x: (s - sz.width) / 2, y: (s - sz.height) / 2)
+      if filled, let cg = NSGraphicsContext.current?.cgContext {
+        cg.saveGState()
+        cg.setBlendMode(.destinationOut)
+        str.draw(at: pt, withAttributes: attrs)
+        cg.restoreGState()
+      } else {
+        str.draw(at: pt, withAttributes: attrs)
+      }
     }
     func glyphText(_ text: String, scale: CGFloat = 0.62, bold: Bool = true) {
       let font = uiFont(s * scale, bold ? .bold : .medium)
