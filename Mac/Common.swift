@@ -57,9 +57,55 @@ struct PaneZoom {
   }
   var headerHeight: CGFloat { rowHeight + 11 }
 }
+private var monoFontCache = [CGFloat: NSFont]()
 func mono(_ n: CGFloat) -> NSFont {
-  NSFont(name: "JetBrainsMono-Regular", size: n)
+  if let cached = monoFontCache[n] { return cached }
+  let font =
+    NSFont(name: "JetBrainsMono-Regular", size: n)
     ?? .monospacedSystemFont(ofSize: n, weight: .regular)
+  monoFontCache[n] = font
+  return font
+}
+private struct FontKey: Hashable {
+  let size: CGFloat
+  let weight: CGFloat
+  let mono: Bool
+}
+private var systemFontCache = [FontKey: NSFont]()
+func uiFont(_ n: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
+  let key = FontKey(size: n, weight: weight.rawValue, mono: false)
+  if let cached = systemFontCache[key] { return cached }
+  let font = NSFont.systemFont(ofSize: n, weight: weight)
+  systemFontCache[key] = font
+  return font
+}
+func monoSysFont(_ n: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
+  let key = FontKey(size: n, weight: weight.rawValue, mono: true)
+  if let cached = systemFontCache[key] { return cached }
+  let font = NSFont.monospacedSystemFont(ofSize: n, weight: weight)
+  systemFontCache[key] = font
+  return font
+}
+private struct SymbolKey: Hashable {
+  let name: String
+  let pointSize: CGFloat
+  let weight: CGFloat
+  let tint: C?
+}
+private var symbolCache = [SymbolKey: NSImage]()
+func symbolImage(
+  _ name: String, pointSize: CGFloat, weight: NSFont.Weight = .regular, tint: C? = nil
+) -> NSImage? {
+  let key = SymbolKey(name: name, pointSize: pointSize, weight: weight.rawValue, tint: tint)
+  if let cached = symbolCache[key] { return cached }
+  guard let baseImage = NSImage(systemSymbolName: name, accessibilityDescription: nil) else {
+    return nil
+  }
+  var config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+  if let tint { config = config.applying(.init(paletteColors: [tint])) }
+  let result = baseImage.withSymbolConfiguration(config) ?? baseImage
+  symbolCache[key] = result
+  return result
 }
 extension String {
   var url: URL { URL(fileURLWithPath: self) }
@@ -79,9 +125,13 @@ extension Array where Element == Any {
   func num(_ i: Int) -> Int { indices.contains(i) ? self[i] as? Int ?? 0 : 0 }
   func rows(_ i: Int) -> Rows { indices.contains(i) ? self[i] as? Rows ?? [] : [] }
 }
-@_silgen_name("editor_call") func bridge(
-  _ ptr: UnsafePointer<CChar>, _ sides: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+@_silgen_name("editor_call_bytes") func bridgeBytes(
+  _ ptr: UnsafePointer<UInt8>, _ len: Int,
+  _ sides: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+  _ outLen: UnsafeMutablePointer<Int>?
 ) -> UnsafeMutablePointer<CChar>
+@_silgen_name("editor_ticket") func setRustTicket(
+  _ key: UnsafePointer<UInt8>, _ len: Int, _ gen: Int64)
 @_silgen_name("editor_free") func releaseRust(_ ptr: UnsafeMutablePointer<CChar>)
 struct Reply {
   var value: Any?
@@ -90,13 +140,27 @@ struct Reply {
   var rows: Rows { value as? Rows ?? [] }
 }
 @discardableResult func call(_ op: String, _ args: Dict) -> Reply {
+  if op == "ticket" {
+    if var key = args["ticket"] as? String, !key.isEmpty {
+      let gen = (args["gen"] as? Int).map(Int64.init) ?? -1
+      key.withUTF8 { bytes in
+        if let base = bytes.baseAddress { setRustTicket(base, bytes.count, gen) }
+      }
+    }
+    return Reply(value: true)
+  }
   do {
     var a = args
     a["op"] = op
     let data = try JSONSerialization.data(withJSONObject: a)
-    var sides = [UnsafeMutablePointer<CChar>?](repeating: nil, count: op == "diff" ? 2 : 0)
-    let ptr = String(decoding: data, as: UTF8.self).withCString { input in
-      sides.withUnsafeMutableBufferPointer { bridge(input, $0.isEmpty ? nil : $0.baseAddress) }
+    let sideCount = op == "diff" ? 2 : (op == "preview" || op == "page") ? 1 : 0
+    var sides = [UnsafeMutablePointer<CChar>?](repeating: nil, count: sideCount)
+    var outLen = 0
+    let ptr = data.withUnsafeBytes { raw -> UnsafeMutablePointer<CChar> in
+      let bytes = raw.bindMemory(to: UInt8.self)
+      return sides.withUnsafeMutableBufferPointer { buf in
+        bridgeBytes(bytes.baseAddress!, bytes.count, buf.isEmpty ? nil : buf.baseAddress, &outLen)
+      }
     }
     defer {
       releaseRust(ptr)
@@ -104,14 +168,19 @@ struct Reply {
     }
     let r =
       try JSONSerialization.jsonObject(
-        with: Data(bytesNoCopy: ptr, count: strlen(ptr), deallocator: .none)) as! Dict
-    if sides.count == 2, var row = r["data"] as? Row {
+        with: Data(bytesNoCopy: ptr, count: outLen, deallocator: .none)) as! Dict
+    if sideCount == 2, var row = r["data"] as? Row {
       for i in sides.indices {
         if let text = sides[i], var side = row[i + 2] as? Row {
           side[0] = String(cString: text)
           row[i + 2] = side
         }
       }
+      return Reply(value: row)
+    }
+    if sideCount == 1, let text = sides[0], var row = r["data"] as? Row {
+      let slot = op == "preview" ? 1 : 2
+      if row.indices.contains(slot) { row[slot] = String(cString: text) }
       return Reply(value: row)
     }
     return Reply(value: r["data"], error: r["error"] as? String ?? "")
@@ -162,12 +231,24 @@ extension NSView {
 }
 class Surface: NSView {
   var resize: (() -> Void)?
+  var fillColor: C? {
+    didSet {
+      guard fillColor != oldValue else { return }
+      if fillColor != nil { wantsLayer = true }
+      needsDisplay = true
+    }
+  }
+  override var wantsUpdateLayer: Bool { true }
+  override func updateLayer() {
+    layer?.backgroundColor = fillColor?.cgColor
+  }
   override func layout() {
     super.layout()
     resize?()
   }
 }
-class Handle: NSView {
+final class Handle: NSView {
+  private static let lineColor = muted.withAlphaComponent(0.45)
   var move: ((NSPoint) -> Void)?
   private var offset: CGFloat = 0
   override func mouseDown(with event: NSEvent) {
@@ -180,7 +261,7 @@ class Handle: NSView {
   }
   override func draw(_ dirtyRect: NSRect) {
     guard bounds.height > bounds.width else { return }
-    muted.withAlphaComponent(0.45).setFill()
+    Self.lineColor.setFill()
     NSRect(x: floor(bounds.midX), y: 0, width: 1, height: bounds.height).fill()
   }
   override func resetCursorRects() {
@@ -194,7 +275,7 @@ class Button: NSButton {
     run = fn
     title = text
     isBordered = false
-    font = .systemFont(ofSize: 12, weight: .medium)
+    font = uiFont(12, .medium)
     contentTintColor = ink
     target = self
     action = #selector(go)
@@ -206,7 +287,7 @@ class Button: NSButton {
 }
 func label(_ text: String = "", _ color: C = muted) -> NSTextField {
   let v = NSTextField(labelWithString: text)
-  v.font = .systemFont(ofSize: 12)
+  v.font = uiFont(12)
   v.textColor = color
   v.lineBreakMode = .byTruncatingMiddle
   return v
@@ -228,6 +309,7 @@ class List: NSScrollView, NSTableViewDataSource, NSTableViewDelegate {
   private(set) var zoom: PaneZoom
   var items = Rows() { didSet { table.reloadData() } }
   var render: ((Int, Row) -> NSView)?
+  var reuse: ((NSTableView, Int, Row) -> NSView)?
   var select: ((Int) -> Void)?
   var open: ((Int) -> Void)?
   var context: ((Int) -> NSMenu?)?
@@ -264,8 +346,11 @@ class List: NSScrollView, NSTableViewDataSource, NSTableViewDelegate {
   func numberOfRows(in tableView: NSTableView) -> Int { items.count }
   func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView?
   {
-    let cell = render?(row, items[row]) ?? label("   " + items[row].str(0), ink)
-    if let field = cell as? NSTextField { field.font = .systemFont(ofSize: zoom.labelSize) }
+    let cell =
+      reuse?(tableView, row, items[row])
+      ?? render?(row, items[row])
+      ?? label("   " + items[row].str(0), ink)
+    if let field = cell as? NSTextField { field.font = uiFont(zoom.labelSize) }
     return cell
   }
   func updateZoom(_ delta: Int) {
@@ -292,7 +377,7 @@ class List: NSScrollView, NSTableViewDataSource, NSTableViewDelegate {
     return context?(i)
   }
 }
-class Action: NSMenuItem {
+final class Action: NSMenuItem {
   var fn: () -> Void = {}
   convenience init(_ name: String, _ f: @escaping () -> Void) {
     self.init(title: name, action: #selector(go), keyEquivalent: "")
@@ -322,18 +407,36 @@ func zoomCommand(_ key: String, _ code: UInt16) -> Int? {
 }
 func key(_ event: NSEvent) -> String {
   let flags = event.modifierFlags
-  let special: [UInt16: String] = [
-    53: "esc", 98: "f7", 126: "up", 125: "down", 123: "left", 124: "right", 36: "enter", 48: "tab",
-    116: "pgup", 121: "pgdown", 115: "home", 119: "end",
-  ]
-  return (flags.contains(.control) ? "^" : "") + (flags.contains(.option) ? "~" : "")
-    + (flags.contains(.shift) ? "$" : "") + (flags.contains(.command) ? "@" : "")
-    + (special[event.keyCode] ?? event.charactersIgnoringModifiers?.lowercased() ?? "")
+  let baseKey: String
+  switch event.keyCode {
+  case 53: baseKey = "esc"
+  case 98: baseKey = "f7"
+  case 126: baseKey = "up"
+  case 125: baseKey = "down"
+  case 123: baseKey = "left"
+  case 124: baseKey = "right"
+  case 36: baseKey = "enter"
+  case 48: baseKey = "tab"
+  case 116: baseKey = "pgup"
+  case 121: baseKey = "pgdown"
+  case 115: baseKey = "home"
+  case 119: baseKey = "end"
+  default: baseKey = event.charactersIgnoringModifiers?.lowercased() ?? ""
+  }
+  var prefix = ""
+  if flags.contains(.control) { prefix += "^" }
+  if flags.contains(.option) { prefix += "~" }
+  if flags.contains(.shift) { prefix += "$" }
+  if flags.contains(.command) { prefix += "@" }
+  return prefix.isEmpty ? baseKey : prefix + baseKey
 }
 let fm = FileManager.default
-func stamp(_ p: String) -> String {
-  guard let a = try? fm.attributesOfItem(atPath: p) else { return "" }
-  return
-    "\((a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)-\(a[.size] ?? 0)-\(a[.systemFileNumber] ?? 0)"
+func fileStat(_ path: String) -> (stamp: String, size: Int, isRegular: Bool)? {
+  var st = stat()
+  guard stat(path, &st) == 0 else { return nil }
+  let isRegular = (st.st_mode & S_IFMT) == S_IFREG
+  let s = "\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)-\(st.st_size)-\(st.st_ino)"
+  return (s, Int(st.st_size), isRegular)
 }
-func size(_ p: String) -> Int { (try? fm.attributesOfItem(atPath: p)[.size] as? Int) ?? 0 }
+func stamp(_ p: String) -> String { fileStat(p)?.stamp ?? "" }
+func size(_ p: String) -> Int { fileStat(p)?.size ?? 0 }

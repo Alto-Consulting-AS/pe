@@ -1,15 +1,34 @@
 import Cocoa
+import CoreServices
 
-class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
-  let root: String, win: NSWindow, view = Surface(), tree = List(.explorer), log = List(.gitLog),
-    files = CommitFiles(),
-    bar = Surface(), tabs = TabScrollView(), tabView = NSView(), footer = label(),
-    statusBar = NSView(), position = label(), encoding = label("UTF-8"), heading = Surface(),
-    underline = NSView(),
-    pageSummary = label("", ink), detail = NSTextView(), messagePane = NSScrollView(),
-    logFilters = LogFilters(frame: .zero), filter = NSSearchField(), filterHint = label("⌥⌘L", ink),
-    divider = Handle(),
-    horizontal = Handle(), slider = NSSlider()
+private final class FSWatchBox {
+  weak var project: Project?
+  var pending: DispatchWorkItem?
+  init(_ project: Project) { self.project = project }
+}
+
+final class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
+  private static let fsQueue = DispatchQueue(label: "pe.fsevents", qos: .utility)
+  private var fsStream: FSEventStreamRef?
+  private(set) var gitViewsLoaded = false
+  private(set) var largeViewsLoaded = false
+  private var pendingCommitMessage: String?
+
+  let root: String, win: NSWindow, view = Surface(), tree = List(.explorer),
+    tabs = TabScrollView(), tabView = Surface(), footer = label(),
+    statusBar = Surface(), position = label(), encoding = label("UTF-8"), heading = Surface(),
+    underline = NSView(), divider = Handle()
+  lazy var log = List(.gitLog)
+  lazy var files = CommitFiles()
+  lazy var bar = Surface()
+  lazy var pageSummary = label("", ink)
+  lazy var detail = NSTextView()
+  lazy var messagePane = NSScrollView()
+  lazy var logFilters = LogFilters(frame: .zero)
+  lazy var filter = NSSearchField()
+  lazy var filterHint = label("⌥⌘L", ink)
+  lazy var horizontal = Handle()
+  lazy var slider = NSSlider()
   var messageZoom = PaneZoom(.commitMessage)
   private(set) var changesPanel: Changes?
   var branchMenu: BranchMenu?
@@ -44,6 +63,7 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     guard let s = self else { return }
     s.following.toggle()
     if s.following { s.page(max(0, s.lines - 32)) }
+    s.updateTimer()
     s.layout()
   }
   lazy var git = Button("") { [weak self] in self?.showBranches() }
@@ -66,6 +86,10 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
   var prefs: String { (standalone ? "standalone." : "project.") + root }
   var pageOffsets = [String: Int]()
   let standalone: Bool
+  deinit {
+    timer?.invalidate()
+    stopWatcher()
+  }
   init(_ p: String, standalone: Bool = false) {
     self.standalone = standalone
     root = p.physicalPath
@@ -76,61 +100,27 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     win.delegate = self
     win.contentView = view
     if standalone { showTree = false }
-    view.bg(edge)
-    view.add(
-      tree, heading, scroll, tabs, updateButton, statusBar, bar, log, files, messagePane,
-      divider, horizontal, loadMore)
+    view.fillColor = edge
+    view.add(tree, heading, scroll, tabs, updateButton, statusBar, divider)
     setupStatus()
-    heading.bg(chrome)
+    heading.fillColor = chrome
     heading.add(projectButton, changesButton, more, underline)
     underline.bg(accent)
     projectButton.toolTip = "Project  ⌘1"
     changesButton.toolTip = "Local Changes  ⌃9"
-    logFilters.project = self
-    bar.add(logButton, historyButton, filter, filterHint, logFilters, hideGit)
-    bar.bg(chrome)
-    applyToolbarZoom()
-    messagePane.backgroundColor = EditorTab.strip
-    messagePane.hasVerticalScroller = true
-    messagePane.autohidesScrollers = true
-    messagePane.documentView = detail
-    detail.backgroundColor = EditorTab.strip
-    detail.isRichText = false
-    detail.isEditable = false
-    detail.isSelectable = true
-    detail.isVerticallyResizable = true
-    detail.autoresizingMask = [.width]
-    detail.textContainer?.widthTracksTextView = true
-    detail.textContainer?.lineFragmentPadding = 0
-    detail.font = .monospacedSystemFont(ofSize: messageZoom.size, weight: .semibold)
-    detail.textColor = ink
-    filter.placeholderString = "Filter by message, author, branch or hash"
-    filter.toolTip = "Filter Git commits (⌥⌘L)"
-    filter.target = self
-    filter.action = #selector(textFilterChanged)
-    filter.sendsSearchStringImmediately = true
-    updateButton.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
+    updateButton.image = symbolImage("arrow.down.circle", pointSize: 13)
     updateButton.imagePosition = .imageLeading
     updateButton.contentTintColor = .white
     updateButton.bg(C(0x285fae))
     updateButton.toolTip = "Download, verify and restart PE"
     tabs.documentView = tabView
     tabs.backgroundColor = EditorTab.strip
-    tabView.bg(EditorTab.strip)
+    tabView.fillColor = EditorTab.strip
     tabs.hasHorizontalScroller = false
     tabs.drawsBackground = true
-    slider.minValue = 0
-    slider.maxValue = 1
-    slider.target = self
-    slider.action = #selector(scrub)
     view.resize = { [weak self] in self?.layout() }
     divider.move = { [weak self] p in
       self?.side = max(150, p.x)
-      self?.layout()
-      self?.scheduleLayout()
-    }
-    horizontal.move = { [weak self] p in
-      self?.bottom = max(140, p.y - 27)
       self?.layout()
       self?.scheduleLayout()
     }
@@ -140,6 +130,7 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
       s.advancePage(n)
     }
     tree.render = { [weak self] _, r in self?.treeRow(r) ?? NSView() }
+    tree.reuse = { [weak self] table, _, r in self?.treeCell(in: table, row: r) ?? NSView() }
     tree.open = { [weak self] i in self?.openTree(i) }
     tree.table.action = #selector(treeClick)
     tree.table.target = self
@@ -147,17 +138,6 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     let right = NSClickGestureRecognizer(target: self, action: #selector(treeRight(_:)))
     right.buttonMask = 2
     tree.table.addGestureRecognizer(right)
-    log.render = { [weak self] _, r in commitView(r, zoom: self?.log.zoom ?? PaneZoom(.gitLog)) }
-    log.select = { [weak self] _ in self?.selectedCommit() }
-    log.open = { [weak self] _ in self?.showDiff() }
-    files.open = { [weak self] _ in
-      if self?.files.selectedNode?.folder == false { self?.showDiff() }
-    }
-    for list in [log, files] {
-      let click = NSClickGestureRecognizer(target: self, action: #selector(gitRight(_:)))
-      click.buttonMask = 2
-      list.table.addGestureRecognizer(click)
-    }
     var active: String?
     win.isRestorable = false
     if let config = UserDefaults.standard.dictionary(forKey: prefs) {
@@ -211,19 +191,149 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
         s.refreshGit()
         s.markers()
       }
+      startWatcher()
     }
-    timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-      self?.poll()
+  }
+  func ensureGitViews() {
+    guard !gitViewsLoaded else { return }
+    gitViewsLoaded = true
+    view.add(bar, log, files, messagePane, horizontal, loadMore)
+    logFilters.project = self
+    bar.add(logButton, historyButton, filter, filterHint, logFilters, hideGit)
+    bar.fillColor = chrome
+    applyToolbarZoom()
+    messagePane.backgroundColor = EditorTab.strip
+    messagePane.hasVerticalScroller = true
+    messagePane.autohidesScrollers = true
+    messagePane.documentView = detail
+    detail.backgroundColor = EditorTab.strip
+    detail.isRichText = false
+    detail.isEditable = false
+    detail.isSelectable = true
+    detail.isVerticallyResizable = true
+    detail.autoresizingMask = [.width]
+    detail.textContainer?.widthTracksTextView = true
+    detail.textContainer?.lineFragmentPadding = 0
+    detail.font = monoSysFont(messageZoom.size, .semibold)
+    detail.textColor = ink
+    filter.placeholderString = "Filter by message, author, branch or hash"
+    filter.toolTip = "Filter Git commits (⌥⌘L)"
+    filter.target = self
+    filter.action = #selector(textFilterChanged)
+    filter.sendsSearchStringImmediately = true
+    horizontal.move = { [weak self] p in
+      self?.bottom = max(140, p.y - 27)
+      self?.layout()
+      self?.scheduleLayout()
+    }
+    log.render = { [weak self] _, r in commitView(r, zoom: self?.log.zoom ?? PaneZoom(.gitLog)) }
+    log.reuse = { [weak self] table, _, r in
+      commitCell(in: table, row: r, zoom: self?.log.zoom ?? PaneZoom(.gitLog))
+    }
+    log.select = { [weak self] _ in self?.selectedCommit() }
+    log.open = { [weak self] _ in self?.showDiff() }
+    files.open = { [weak self] _ in
+      if self?.files.selectedNode?.folder == false { self?.showDiff() }
+    }
+    for list in [log, files] {
+      let click = NSClickGestureRecognizer(target: self, action: #selector(gitRight(_:)))
+      click.buttonMask = 2
+      list.table.addGestureRecognizer(click)
+    }
+    if let pending = pendingCommitMessage {
+      pendingCommitMessage = nil
+      setCommitMessage(pending)
+    }
+  }
+  func ensureLargeViews() {
+    guard !largeViewsLoaded else { return }
+    largeViewsLoaded = true
+    statusBar.add(slider, tail, pageSummary)
+    slider.minValue = 0
+    slider.maxValue = 1
+    slider.target = self
+    slider.action = #selector(scrub)
+    pageSummary.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    pageSummary.alignment = .right
+    pageSummary.toolTip = "Read-only · total lines"
+  }
+  func startWatcher() {
+    guard !standalone, fsStream == nil else { return }
+    let box = FSWatchBox(self)
+    var context = FSEventStreamContext(
+      version: 0,
+      info: Unmanaged.passUnretained(box).toOpaque(),
+      retain: { ptr in
+        guard let ptr else { return nil }
+        _ = Unmanaged<FSWatchBox>.fromOpaque(ptr).retain()
+        return ptr
+      },
+      release: { ptr in
+        guard let ptr else { return }
+        Unmanaged<FSWatchBox>.fromOpaque(ptr).release()
+      },
+      copyDescription: nil
+    )
+    let callback: FSEventStreamCallback = { _, info, _, _, _, _ in
+      guard let info else { return }
+      let box = Unmanaged<FSWatchBox>.fromOpaque(info).takeUnretainedValue()
+      DispatchQueue.main.async { [box] in
+        box.pending?.cancel()
+        let item = DispatchWorkItem { [weak box] in
+          box?.project?.onFileSystemChange()
+        }
+        box.pending = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
+      }
+    }
+    let paths = [root] as CFArray
+    let stream = withExtendedLifetime(box) {
+      FSEventStreamCreate(
+        nil, callback, &context, paths,
+        FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+        0.4,
+        FSEventStreamCreateFlags(
+          kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagNoDefer)
+      )
+    }
+    guard let stream else { return }
+    FSEventStreamSetDispatchQueue(stream, Self.fsQueue)
+    FSEventStreamStart(stream)
+    fsStream = stream
+  }
+  func stopWatcher() {
+    guard let stream = fsStream else { return }
+    fsStream = nil
+    FSEventStreamStop(stream)
+    FSEventStreamInvalidate(stream)
+    FSEventStreamRelease(stream)
+  }
+  func updateTimer() {
+    let needed = (large && (loading || following)) || difference != nil
+    if needed {
+      if timer == nil {
+        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+          self?.poll()
+        }
+      }
+    } else if let existing = timer {
+      existing.invalidate()
+      timer = nil
     }
   }
   func welcome() {
     if code.blame != nil { code.showBlame(false) }
     path = ""
+    code.file = ""
     large = false
     dirty = false
+    following = false
+    loading = false
+    updateTimer()
     code.isEditable = false
     code.load(
-      "\n\n    PE\n\n    ⌘O       Go to class\n    ⌃⌘O     Go to file\n    ⇧⇧      Search everywhere\n    ⇧⌘F     Find in files\n    ⌘9      Git history\n    ⌃9      Local changes"
+      "\n\n    PE\n\n    ⌘O       Go to class\n    ⌃⌘O     Go to file\n    ⇧⇧      Search everywhere\n    ⇧⌘F     Find in files\n    ⌘9      Git history\n    ⌃9      Local changes",
+      colorizeNow: false
     )
     tabBar()
     layout()
@@ -232,11 +342,11 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
   func applyToolbarZoom() {
     let size = toolbarZoom.size + 1
     for button in [logButton, historyButton, hideGit] {
-      button.font = .systemFont(ofSize: size, weight: .medium)
+      button.font = uiFont(size, .medium)
     }
-    filter.font = .systemFont(ofSize: size)
+    filter.font = uiFont(size)
     filter.currentEditor()?.font = filter.font
-    filterHint.font = .systemFont(ofSize: toolbarZoom.size)
+    filterHint.font = uiFont(toolbarZoom.size)
     logFilters.setTextSize(size)
   }
   func layoutUpdateButton(available: Bool, updating: String?, w: CGFloat, h: CGFloat, header: CGFloat) -> CGFloat {
@@ -254,21 +364,32 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     let w = view.bounds.width
     let h = view.bounds.height
     let l: CGFloat = showTree ? min(max(showChanges ? 238 : 158, side), w - 370) : 0
-    let rowHeight = toolbarZoom.rowHeight + 20
-    let logWidth = ceil(logButton.intrinsicContentSize.width) + 32
-    let historyWidth = ceil(historyButton.intrinsicContentSize.width) + 32
-    let searchX = logWidth + historyWidth + 24
-    let hintWidth = ceil(filterHint.intrinsicContentSize.width) + 24
-    let available = w - searchX - hintWidth - 46
-    let stacked = available < logFilters.minimumWidth + max(140, toolbarZoom.size * 9)
-    let toolbar = rowHeight * (stacked ? 2 : 1)
-    let g: CGFloat =
-      showGit
-      ? min(
+    var rowHeight: CGFloat = 0
+    var logWidth: CGFloat = 0
+    var historyWidth: CGFloat = 0
+    var searchX: CGFloat = 0
+    var hintWidth: CGFloat = 0
+    var available: CGFloat = 0
+    var stacked = false
+    var toolbar: CGFloat = 0
+    let g: CGFloat
+    if showGit {
+      ensureGitViews()
+      rowHeight = toolbarZoom.rowHeight + 20
+      logWidth = ceil(logButton.intrinsicContentSize.width) + 32
+      historyWidth = ceil(historyButton.intrinsicContentSize.width) + 32
+      searchX = logWidth + historyWidth + 24
+      hintWidth = ceil(filterHint.intrinsicContentSize.width) + 24
+      available = w - searchX - hintWidth - 46
+      stacked = available < logFilters.minimumWidth + max(140, toolbarZoom.size * 9)
+      toolbar = rowHeight * (stacked ? 2 : 1)
+      g = min(
         max(bottom, toolbar + 90),
-        max(toolbar + 52, h - (showTree && showChanges ? 350 : 230))) : 0
+        max(toolbar + 52, h - (showTree && showChanges ? 350 : 230)))
+    } else {
+      g = 0
+    }
     let y = g + 31
-    let m = w * 0.68
     tree.isHidden = !showTree || showChanges
     changesPanel?.isHidden = !showTree || !showChanges
     heading.isHidden = !showTree
@@ -289,8 +410,9 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     divider.place(l - grab / 2, y, grab, h - y)
     more.place(l - grab / 2 - 38, (header - 27) / 2, 36, 27)
     let oldTabWidth = tabs.bounds.width
-    let reserved = layoutUpdateButton(available: app.updates.available != nil,
-                                      updating: app.updates.progress, w: w, h: h, header: header)
+    let reserved = layoutUpdateButton(
+      available: app.updates.available != nil,
+      updating: app.updates.progress, w: w, h: h, header: header)
     tabs.place(l + 1, h - header, w - l - 1 - reserved, header)
     if oldTabWidth != tabs.bounds.width,
       let selected = tabView.subviews.first(where: { $0.toolTip == path })
@@ -298,43 +420,49 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
       tabView.scrollToVisible(selected.frame)
     }
     scroll.place(l + 1, y, w - l - 1, h - y - tabZoom.headerHeight - 1)
-    for v in [bar, files, messagePane, horizontal] as [NSView] { v.isHidden = !showGit }
-    log.isHidden = !showGit
-    loadMore.isHidden = log.isHidden
-    filter.isHidden = log.isHidden
-    bar.place(0, y - toolbar - 1, w, toolbar)
-    let top = toolbar - rowHeight
-    logButton.place(10, top + 6, logWidth, rowHeight - 12)
-    historyButton.place(15 + logWidth, top + 6, historyWidth, rowHeight - 12)
-    let searchWidth =
-      stacked
-      ? available : min(410 * (toolbarZoom.size + 1) / 14, available - logFilters.minimumWidth)
-    filter.place(searchX, top + 7, searchWidth, rowHeight - 14)
-    filter.placeholderString =
-      searchWidth < 24 * (toolbarZoom.size + 1)
-      ? "Text or hash" : "Filter by message, author, branch or hash"
-    let filtersX = stacked ? 10 : filter.frame.maxX + hintWidth
-    logFilters.place(filtersX, 0, w - filtersX - (stacked ? 10 : 46), rowHeight)
-    logFilters.needsLayout = true
-    filterHint.isHidden = filter.isHidden
-    let hintHeight = filterHint.intrinsicContentSize.height
-    filterHint.place(
-      filter.frame.maxX + 8, top + floor((rowHeight - hintHeight) / 2), hintWidth - 12, hintHeight)
-    hideGit.place(w - 42, top + 6, 34, rowHeight - 12)
-    horizontal.place(0, y - 3, w, 6)
-    let content = max(0, g - toolbar - 1)
-    let messageHeight = min(116, floor(content * 0.33))
-    log.place(0, 30, m - 1, content)
-    files.place(m, 31 + messageHeight, w - m, content - messageHeight - 1)
-    messagePane.place(m, 30, w - m, messageHeight)
-    let inset = min(14, floor(messageHeight * 0.15))
-    detail.textContainerInset = NSSize(width: 14, height: inset)
-    detail.minSize = messagePane.contentSize
-    loadMore.place(m - 78, 32, 70, 23)
-    layoutStatus()
-    for (b, n) in [(logButton, "Log"), (historyButton, "History")] {
-      b.bg(mode == n ? C(0x3b5069) : chrome)
+    if showGit {
+      let m = w * 0.68
+      for v in [bar, files, messagePane, horizontal, log, loadMore, filter, filterHint] as [NSView] {
+        v.isHidden = false
+      }
+      bar.place(0, y - toolbar - 1, w, toolbar)
+      let top = toolbar - rowHeight
+      logButton.place(10, top + 6, logWidth, rowHeight - 12)
+      historyButton.place(15 + logWidth, top + 6, historyWidth, rowHeight - 12)
+      let searchWidth =
+        stacked
+        ? available : min(410 * (toolbarZoom.size + 1) / 14, available - logFilters.minimumWidth)
+      filter.place(searchX, top + 7, searchWidth, rowHeight - 14)
+      filter.placeholderString =
+        searchWidth < 24 * (toolbarZoom.size + 1)
+        ? "Text or hash" : "Filter by message, author, branch or hash"
+      let filtersX = stacked ? 10 : filter.frame.maxX + hintWidth
+      logFilters.place(filtersX, 0, w - filtersX - (stacked ? 10 : 46), rowHeight)
+      logFilters.needsLayout = true
+      let hintHeight = filterHint.intrinsicContentSize.height
+      filterHint.place(
+        filter.frame.maxX + 8, top + floor((rowHeight - hintHeight) / 2), hintWidth - 12,
+        hintHeight)
+      hideGit.place(w - 42, top + 6, 34, rowHeight - 12)
+      horizontal.place(0, y - 3, w, 6)
+      let content = max(0, g - toolbar - 1)
+      let messageHeight = min(116, floor(content * 0.33))
+      log.place(0, 30, m - 1, content)
+      files.place(m, 31 + messageHeight, w - m, content - messageHeight - 1)
+      messagePane.place(m, 30, w - m, messageHeight)
+      let inset = min(14, floor(messageHeight * 0.15))
+      detail.textContainerInset = NSSize(width: 14, height: inset)
+      detail.minSize = messagePane.contentSize
+      loadMore.place(m - 78, 32, 70, 23)
+      for (b, n) in [(logButton, "Log"), (historyButton, "History")] {
+        b.bg(mode == n ? C(0x3b5069) : chrome)
+      }
+    } else if gitViewsLoaded {
+      for v in [bar, files, messagePane, horizontal, log, loadMore, filter, filterHint] as [NSView] {
+        v.isHidden = true
+      }
     }
+    layoutStatus()
   }
   func tabBar() {
     var existing = [String: EditorTab]()
@@ -356,6 +484,8 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
   }
   func windowDidBecomeKey(_ notification: Notification) {
     tabView.subviews.forEach { $0.needsDisplay = true }
+    if !standalone { refreshGit() }
+    checkDiskChange()
   }
   func toggleTree() {
     showTree.toggle()
@@ -363,7 +493,7 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     win.makeFirstResponder(showTree ? (showChanges ? changes.list.table : tree.table) : code)
   }
   var gitFocused: Bool {
-    guard showGit, let focus = win.firstResponder else { return false }
+    guard showGit, gitViewsLoaded, let focus = win.firstResponder else { return false }
     return focus === detail || focus === log.table || focus === files.table
       || focus === filter.currentEditor()
       || (focus as? NSView)?.isDescendant(of: bar) == true || focus === loadMore || focus === git
@@ -403,7 +533,7 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
       }
       return
     }
-    if mode == "Log", let index = log.items.firstIndex(where: { $0.str(0) == hash }) {
+    if gitViewsLoaded, mode == "Log", let index = log.items.firstIndex(where: { $0.str(0) == hash }) {
       showGit = true
       layout()
       log.pick(index)
@@ -449,7 +579,11 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
         s.statusStamp = r.row.str(3)
         s.local = files.filter { $0.str(1) != "!!" }
         s.statuses.removeAll(keepingCapacity: true)
-        for row in files { s.statuses[(s.repo + "/" + row.str(0)).url.path] = row.str(1) }
+        for row in files {
+          let rel = row.str(0)
+          let clean = rel.hasSuffix("/") ? String(rel.dropLast()) : rel
+          s.statuses[s.repo + "/" + clean] = row.str(1)
+        }
       }
       let changedHead = s.revision != newRevision || previousBranch != s.git.title
       if changedHead { s.changesPanel?.selected.removeAll() }
@@ -531,6 +665,10 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
   }
   func setCommitMessage(_ text: String) {
+    guard gitViewsLoaded else {
+      pendingCommitMessage = text
+      return
+    }
     detail.string = text
     detail.toolTip = nil
     detail.setSelectedRange(NSRange(location: 0, length: 0))
@@ -562,12 +700,12 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
       return
     }
     guard !repo.isEmpty, save() else { return }
-    let paths = files.paths
     if !showGit || win.firstResponder === tree.table {
       let f = win.firstResponder === tree.table ? tree.item.str(0) : path
       if !f.isEmpty { diff([f.rel(repo)], 0, "HEAD", "local") }
       return
     }
+    let paths = files.paths
     if win.firstResponder === files.table && files.toggleFolder() { return }
     guard !paths.isEmpty else { return }
     let index = paths.firstIndex(of: files.item.str(0)) ?? 0
@@ -579,9 +717,11 @@ class Project: NSObject, NSWindowDelegate, NSTextViewDelegate {
     difference?.win.close()
     let old = win.firstResponder
     difference = Difference(repo, paths, i, left, right, frame: win.frame, ownerID: prefs)
+    updateTimer()
     difference?.present()
     difference?.onClose = { [weak self, weak old] in
       self?.difference = nil
+      self?.updateTimer()
       self?.win.makeKeyAndOrderFront(nil)
       self?.win.makeFirstResponder(old)
     }

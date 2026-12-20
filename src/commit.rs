@@ -20,7 +20,13 @@ fn run(root: &str, args: &[&str], input: Option<&str>) -> Result<String, String>
         .stderr(Stdio::piped())
         .spawn()
         .map_err(err)?;
-    let write = input.map(|msg| child.stdin.take().unwrap().write_all(msg.as_bytes()));
+    let write = input.map(|msg| {
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing stdin"))
+            .and_then(|mut s| s.write_all(msg.as_bytes()))
+    });
     let result = child.wait_with_output().map_err(err)?;
     if !result.status.success() {
         return Err(format!(

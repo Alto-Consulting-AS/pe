@@ -1,5 +1,88 @@
 import Cocoa
 
+private final class BranchRowCell: NSTableCellView {
+  static let reuseID = NSUserInterfaceItemIdentifier("BranchRowCell")
+  private static let activeColor = C(0xf3be56)
+  private static let ruleColor = C(0x515457)
+  let rule = Surface()
+  let icon = NSImageView()
+  let title = label("", ink)
+  let hint = label("")
+  let arrow = NSImageView()
+  private var depth = 0
+  private var scale: CGFloat = 1
+  private var nested = false
+  private var isBranch = false
+  private var hasHint = false
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    identifier = Self.reuseID
+    rule.fillColor = Self.ruleColor
+    add(rule, icon, title, hint, arrow)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func configure(_ row: Row, current: String, zoom: PaneZoom) {
+    let id = row.str(0)
+    let kind = row.str(3)
+    depth = row.num(4)
+    let active = id == "refs/heads/" + current
+    nested = kind == "group" && depth > 0
+    isBranch = kind == "branch"
+    let size = zoom.size + 1
+    scale = size / 14
+    title.stringValue = row.str(1)
+    title.font = uiFont(size, active ? .semibold : .regular)
+    let hintText = kind == "⌃9" ? kind : ""
+    hasHint = !hintText.isEmpty
+    hint.stringValue = hintText
+    hint.font = uiFont(max(8, size - 2))
+    let sym = row.str(2)
+    if !sym.isEmpty {
+      icon.image = symbolImage(sym, pointSize: (kind == "group" ? 10 : 13) * scale, weight: .medium)
+      icon.isHidden = false
+    } else {
+      icon.image = nil
+      icon.isHidden = true
+    }
+    icon.contentTintColor = active ? Self.activeColor : ink
+    if isBranch {
+      arrow.image = symbolImage("chevron.right", pointSize: 10 * scale, weight: .medium)
+      arrow.contentTintColor = muted
+      arrow.isHidden = false
+      toolTip = id
+    } else if nested {
+      arrow.image = symbolImage("folder", pointSize: 13 * scale, weight: .regular)
+      arrow.contentTintColor = ink
+      arrow.isHidden = false
+      toolTip = nil
+    } else {
+      arrow.image = nil
+      arrow.isHidden = true
+      toolTip = nil
+    }
+    rule.isHidden = id != "new" && !(kind == "group" && depth == 0)
+    needsLayout = true
+  }
+
+  override func layout() {
+    super.layout()
+    let x = 17 + CGFloat(depth) * min(30, 20 * scale)
+    let w = bounds.width
+    let h = bounds.height
+    rule.place(12, h - 1, w - 24, 1)
+    icon.place(x, 0, 20 * scale, h)
+    let start = x + (nested ? 47 : 28) * scale
+    let end = isBranch ? 36 * scale : (!hasHint ? 12 : 56 * scale)
+    let line = title.intrinsicContentSize.height
+    title.place(start, floor((h - line) / 2), w - start - end, line)
+    let hintHeight = hint.intrinsicContentSize.height
+    hint.place(w - 46 * scale, floor((h - hintHeight) / 2), 40 * scale, hintHeight)
+    arrow.place(nested ? x + 22 * scale : w - 30 * scale, 0, 18 * scale, h)
+  }
+}
+
 final class BranchMenu: NSViewController, NSSearchFieldDelegate, NSPopoverDelegate {
   weak var project: Project?
   let popup = NSPopover(), query = NSSearchField(), list = List(.branchMenu, EditorTab.strip)
@@ -17,7 +100,7 @@ final class BranchMenu: NSViewController, NSSearchFieldDelegate, NSPopoverDelega
     let surface = Surface()
     view = surface
     surface.resize = { [weak self] in self?.layoutControls() }
-    view.bg(EditorTab.strip)
+    surface.fillColor = EditorTab.strip
     view.add(query, list)
     query.placeholderString = "Search for branches and actions"
     query.delegate = self
@@ -26,6 +109,14 @@ final class BranchMenu: NSViewController, NSSearchFieldDelegate, NSPopoverDelega
     list.table.action = #selector(activate)
     list.table.doubleAction = nil
     list.render = { [weak self] _, row in self?.cell(row) ?? NSView() }
+    list.reuse = { [weak self] table, _, row in
+      guard let s = self else { return NSView() }
+      let v =
+        (table.makeView(withIdentifier: BranchRowCell.reuseID, owner: nil) as? BranchRowCell)
+        ?? BranchRowCell(frame: .zero)
+      v.configure(row, current: s.current, zoom: s.list.zoom)
+      return v
+    }
   }
 
   private func layoutControls() {
@@ -37,7 +128,7 @@ final class BranchMenu: NSViewController, NSSearchFieldDelegate, NSPopoverDelega
 
   private func applySize() {
     let zoom = list.zoom
-    query.font = .systemFont(ofSize: zoom.size + 1)
+    query.font = uiFont(zoom.size + 1)
     query.currentEditor()?.font = query.font
     let screen = project?.win.screen ?? NSScreen.main
     let available = screen?.visibleFrame.size ?? NSSize(width: 1000, height: 800)
@@ -134,54 +225,8 @@ final class BranchMenu: NSViewController, NSSearchFieldDelegate, NSPopoverDelega
   }
 
   private func cell(_ row: Row) -> NSView {
-    let v = Surface()
-    let icon = NSImageView()
-    let arrow = NSImageView()
-    let title = label(row.str(1), ink)
-    let kind = row.str(3)
-    let active = row.str(0) == "refs/heads/" + current
-    let hint = label(kind == "⌃9" ? kind : "")
-    let nested = kind == "group" && row.num(4) > 0
-    let size = list.zoom.size + 1
-    let scale = size / 14
-    hint.font = .systemFont(ofSize: max(8, size - 2))
-    title.font = .systemFont(ofSize: size, weight: active ? .semibold : .regular)
-    if !row.str(2).isEmpty {
-      icon.image = NSImage(systemSymbolName: row.str(2), accessibilityDescription: nil)
-    }
-    icon.contentTintColor = active ? C(0xf3be56) : ink
-    icon.symbolConfiguration = .init(
-      pointSize: (kind == "group" ? 10 : 13) * scale, weight: .medium)
-    if kind == "branch" {
-      arrow.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
-      arrow.contentTintColor = muted
-      arrow.symbolConfiguration = .init(pointSize: 10 * scale, weight: .medium)
-      v.toolTip = row.str(0)
-    }
-    if nested {
-      arrow.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
-      arrow.contentTintColor = ink
-      arrow.symbolConfiguration = .init(pointSize: 13 * scale, weight: .regular)
-    }
-    let rule = NSView()
-    rule.bg(C(0x515457))
-    rule.isHidden = row.str(0) != "new" && !(kind == "group" && row.num(4) == 0)
-    v.add(rule, icon, title, hint, arrow)
-    v.resize = { [weak v] in
-      guard let v else { return }
-      let x = 17 + CGFloat(row.num(4)) * min(30, 20 * scale)
-      let w = v.bounds.width
-      rule.place(12, v.bounds.height - 1, w - 24, 1)
-      let h = v.bounds.height
-      icon.place(x, 0, 20 * scale, h)
-      let start = x + (nested ? 47 : 28) * scale
-      let end = kind == "branch" ? 36 * scale : hint.stringValue.isEmpty ? 12 : 56 * scale
-      let line = title.intrinsicContentSize.height
-      title.place(start, floor((h - line) / 2), w - start - end, line)
-      let hintHeight = hint.intrinsicContentSize.height
-      hint.place(w - 46 * scale, floor((h - hintHeight) / 2), 40 * scale, hintHeight)
-      arrow.place(nested ? x + 22 * scale : w - 30 * scale, 0, 18 * scale, h)
-    }
+    let v = BranchRowCell(frame: .zero)
+    v.configure(row, current: current, zoom: list.zoom)
     return v
   }
 

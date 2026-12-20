@@ -1,5 +1,5 @@
 use super::*;
-use similar::{ChangeTag, TextDiff};
+use similar::{ChangeTag, TextDiff, algorithms::DiffHook};
 use std::process::Command;
 fn command(p: &str) -> Command {
     let mut cmd = Command::new("/usr/bin/git");
@@ -20,36 +20,268 @@ fn git(p: &str, args: &[&str]) -> Result<String, String> {
     }
     Ok(utf8_lossy(r.stdout))
 }
-fn snapshot(p: &str, rev: &str, file: &str) -> Result<String, String> {
-    if rev.is_empty() {
-        return Ok(String::new());
-    }
+fn read_local_snapshot(p: &str, file: &str) -> Result<String, String> {
     let local = std::path::Path::new(p).join(file);
-    let obj = format!("{rev}:{file}");
-    let size = if rev == "local" {
-        match fs::metadata(&local) {
-            Ok(m) => m.len(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-            Err(e) => return Err(err(e)),
-        }
-    } else {
-        match git(p, &["cat-file", "-s", &obj]) {
-            Ok(v) => v.trim().parse().map_err(err)?,
-            Err(_) => return Ok(String::new()),
-        }
+    let size = match fs::metadata(&local) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(err(e)),
     };
-    if size > 8388608 {
+    if size > 8_388_608 {
         return Err("Diff limit is 8 MiB per version".into());
     }
-    let t = if rev == "local" {
-        fs::read_to_string(local).map_err(err)?
-    } else {
-        git(p, &["cat-file", "blob", &obj])?
+    let bytes = fs::read(&local).map_err(err)?;
+    if memchr::memchr(0, &bytes).is_some() {
+        return Err("Binary file".into());
+    }
+    String::from_utf8(bytes).map_err(err)
+}
+fn cat_file_single(p: &str, spec: &str) -> Result<String, String> {
+    let size: u64 = match git(p, &["cat-file", "-s", spec]) {
+        Ok(v) => v.trim().parse().map_err(err)?,
+        Err(_) => return Ok(String::new()),
     };
-    if t.contains('\0') {
+    if size > 8_388_608 {
+        return Err("Diff limit is 8 MiB per version".into());
+    }
+    let t = git(p, &["cat-file", "blob", spec])?;
+    if memchr::memchr(0, t.as_bytes()).is_some() {
         return Err("Binary file".into());
     }
     Ok(t)
+}
+fn cat_file_batch(p: &str, specs: &[String]) -> Result<Vec<String>, String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if specs.iter().any(|s| s.contains('\n')) {
+        return specs.iter().map(|s| cat_file_single(p, s)).collect();
+    }
+    let mut child = command(p)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(err)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut req = String::new();
+        for spec in specs {
+            req.push_str(spec);
+            req.push('\n');
+        }
+        let _ = stdin.write_all(req.as_bytes());
+    }
+    let stdout = child.stdout.take().ok_or("Missing git cat-file stdout")?;
+    let mut reader = BufReader::new(stdout);
+    let mut out = Vec::with_capacity(specs.len());
+    let mut header = String::new();
+    let mut early_err: Option<String> = None;
+    for _ in specs {
+        header.clear();
+        let n = match reader.read_line(&mut header) {
+            Ok(n) => n,
+            Err(e) => {
+                early_err = Some(err(e));
+                break;
+            }
+        };
+        if n == 0 {
+            early_err = Some("Unexpected EOF from git cat-file".into());
+            break;
+        }
+        let line = header.trim_end_matches(['\r', '\n']);
+        if line.ends_with(" missing") || line.ends_with(" ambiguous") {
+            out.push(String::new());
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let _oid = parts.next();
+        let kind = parts.next().unwrap_or("");
+        let size: u64 = match parts.next().and_then(|s| s.parse().ok()) {
+            Some(v) => v,
+            None => {
+                early_err = Some(format!("Invalid git cat-file header: {line}"));
+                break;
+            }
+        };
+        if size > 8_388_608 {
+            early_err = Some("Diff limit is 8 MiB per version".into());
+            break;
+        }
+        if kind != "blob" {
+            early_err = Some(format!("Not a blob: {kind}"));
+            break;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if let Err(e) = reader.read_exact(&mut buf) {
+            early_err = Some(err(e));
+            break;
+        }
+        let mut nl = [0u8; 1];
+        let _ = reader.read_exact(&mut nl);
+        if memchr::memchr(0, &buf).is_some() {
+            early_err = Some("Binary file".into());
+            break;
+        }
+        out.push(utf8_lossy(buf));
+    }
+    if let Some(e) = early_err {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    drop(reader);
+    let output = child.wait_with_output().map_err(err)?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().into());
+    }
+    Ok(out)
+}
+fn diff_snapshots(p: &str, left: &str, rev: &str, file: &str) -> Result<(String, Option<String>), String> {
+    let same = left == rev;
+    let mut specs = Vec::with_capacity(2);
+    let left_idx = if !left.is_empty() && left != "local" {
+        specs.push(format!("{left}:{file}"));
+        Some(0)
+    } else {
+        None
+    };
+    let right_idx = if !same && !rev.is_empty() && rev != "local" {
+        let idx = specs.len();
+        specs.push(format!("{rev}:{file}"));
+        Some(idx)
+    } else {
+        None
+    };
+    let mut fetched = cat_file_batch(p, &specs)?;
+    let old = if left.is_empty() {
+        String::new()
+    } else if left == "local" {
+        read_local_snapshot(p, file)?
+    } else {
+        std::mem::take(&mut fetched[left_idx.unwrap()])
+    };
+    let new = if same {
+        None
+    } else if rev.is_empty() {
+        Some(String::new())
+    } else if rev == "local" {
+        Some(read_local_snapshot(p, file)?)
+    } else {
+        Some(std::mem::take(&mut fetched[right_idx.unwrap()]))
+    };
+    Ok((old, new))
+}
+fn find_git_root(p: &str) -> Result<String, String> {
+    if let Ok(canon) = fs::canonicalize(p) {
+        let inside_dot_git = canon.components().any(|c| c.as_os_str() == ".git");
+        if !inside_dot_git {
+            let mut cur = if canon.is_file() {
+                canon.parent()
+            } else {
+                Some(canon.as_path())
+            };
+            while let Some(dir) = cur {
+                let dot_git = dir.join(".git");
+                if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+                    if meta.is_dir() && dot_git.join("HEAD").is_file() {
+                        if let Some(s) = dir.to_str() {
+                            return Ok(s.to_owned());
+                        }
+                    } else if meta.is_file()
+                        && meta.len() < 4096
+                        && fs::read_to_string(&dot_git).is_ok_and(|c| c.starts_with("gitdir:"))
+                        && let Some(s) = dir.to_str()
+                    {
+                        return Ok(s.to_owned());
+                    }
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+    Ok(git(p, &["rev-parse", "--show-toplevel"])?
+        .trim_end()
+        .to_owned())
+}
+// `--all` covers every ref under `refs/`. We only need to append `HEAD` when
+// HEAD is detached (a raw object ID). Avoid spawning `git rev-parse` in the
+// common attached-branch case by inspecting `.git/HEAD` directly.
+fn needs_head_arg(root: &str) -> bool {
+    let dot_git = std::path::Path::new(root).join(".git");
+    let head_path = if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+        if meta.is_dir() {
+            Some(dot_git.join("HEAD"))
+        } else if meta.is_file() && meta.len() < 4096 {
+            fs::read_to_string(&dot_git)
+                .ok()
+                .and_then(|c| c.strip_prefix("gitdir:").map(|rest| rest.trim().to_owned()))
+                .map(|g| {
+                    let gp = std::path::PathBuf::from(g);
+                    let resolved = if gp.is_absolute() {
+                        gp
+                    } else {
+                        std::path::Path::new(root).join(gp)
+                    };
+                    resolved.join("HEAD")
+                })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(hp) = head_path
+        && let Ok(content) = fs::read_to_string(hp)
+    {
+        let trimmed = content.trim();
+        if trimmed.starts_with("ref: refs/") {
+            return false;
+        }
+        if matches!(trimmed.len(), 40 | 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+    }
+    git(root, &["rev-parse", "--verify", "HEAD"]).is_ok()
+}
+#[inline]
+fn is_ascii_ws(b: u8) -> bool {
+    b == b' ' || (9..=13).contains(&b)
+}
+#[derive(Debug)]
+struct IgnoreWs<'a>(&'a str);
+impl PartialEq for IgnoreWs<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.0.is_ascii() && other.0.is_ascii() {
+            self.0
+                .bytes()
+                .filter(|&b| !is_ascii_ws(b))
+                .eq(other.0.bytes().filter(|&b| !is_ascii_ws(b)))
+        } else {
+            self.0
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .eq(other.0.chars().filter(|c| !c.is_whitespace()))
+        }
+    }
+}
+impl Eq for IgnoreWs<'_> {}
+impl std::hash::Hash for IgnoreWs<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.0.is_ascii() {
+            for b in self.0.bytes().filter(|&b| !is_ascii_ws(b)) {
+                state.write_u8(b);
+            }
+        } else {
+            for c in self.0.chars().filter(|c| !c.is_whitespace()) {
+                state.write_u32(c as u32);
+            }
+        }
+        state.write_u8(0xff);
+    }
 }
 fn words(a: &str, b: &str) -> [Vec<[usize; 2]>; 2] {
     let mut offsets = [0, 0];
@@ -58,7 +290,7 @@ fn words(a: &str, b: &str) -> [Vec<[usize; 2]>; 2] {
         return out;
     }
     for c in TextDiff::from_words(a, b).iter_all_changes() {
-        let n = c.value().encode_utf16().count();
+        let n = utf16_len(c.value());
         for i in 0..2 {
             if c.tag() == [ChangeTag::Insert, ChangeTag::Delete][i] {
                 continue;
@@ -151,21 +383,20 @@ fn diff(old: String, new: Option<String>, ignore: bool, fold: bool) -> Result<Va
         other = lines(b, right_count);
         &other
     };
-    let normalized = |lines: &[&str]| {
-        lines
-            .iter()
-            .map(|s| s.split_whitespace().collect::<String>())
-            .collect::<Vec<_>>()
-    };
-    // Compare slices directly. Myers skips equal prefixes and suffixes
-    // without first allocating a hash table for every distinct source line.
-    fn compare<T: Eq + Ord + std::hash::Hash>(first: &[T], second: &[T]) -> Vec<similar::DiffOp> {
-        similar::capture_diff_slices_deadline(
-            similar::Algorithm::Myers,
+    // Call Myers directly to avoid monomorphizing Patience/LCS algorithms.
+    fn compare<T: PartialEq>(first: &[T], second: &[T]) -> Vec<similar::DiffOp> {
+        let mut hook = similar::algorithms::Replace::new(similar::algorithms::Capture::new());
+        let deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(800));
+        let _ = similar::algorithms::myers::diff_deadline(
+            &mut hook,
             first,
+            0..first.len(),
             second,
-            Some(std::time::Instant::now() + std::time::Duration::from_millis(800)),
-        )
+            0..second.len(),
+            deadline,
+        );
+        let _ = hook.finish();
+        hook.into_inner().into_ops()
     }
     let ops = if same {
         vec![similar::DiffOp::Equal {
@@ -174,7 +405,9 @@ fn diff(old: String, new: Option<String>, ignore: bool, fold: bool) -> Result<Va
             len: left.len(),
         }]
     } else if ignore {
-        compare(&normalized(&left), &normalized(right))
+        let l: Vec<IgnoreWs> = left.iter().map(|&s| IgnoreWs(s)).collect();
+        let r: Vec<IgnoreWs> = right.iter().map(|&s| IgnoreWs(s)).collect();
+        compare(&l, &r)
     } else {
         compare(&left, right)
     };
@@ -249,7 +482,7 @@ fn diff(old: String, new: Option<String>, ignore: bool, fold: bool) -> Result<Va
     }
     if reuse {
         lhs.text = old;
-        rhs.text = new.expect("identical revisions returned early");
+        rhs.text = new.unwrap_or_default();
     }
     Ok(Value::Array(vec![
         json!(runs),
@@ -314,7 +547,7 @@ fn log_lines(a: &Value) -> Result<Vec<String>, String> {
         cmd.args(["--no-walk", &query]);
     } else if file.is_empty() {
         cmd.arg("--all");
-        if git(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+        if needs_head_arg(root) {
             cmd.arg("HEAD");
         }
     }
@@ -324,6 +557,25 @@ fn log_lines(a: &Value) -> Result<Vec<String>, String> {
     } else {
         cmd.arg(file);
     }
+    if query.is_empty() {
+        if cancelled(a) {
+            return Err("Cancelled".into());
+        }
+        let out = cmd.output().map_err(err)?;
+        if cancelled(a) {
+            return Err("Cancelled".into());
+        }
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let text = utf8_lossy(out.stdout);
+        return Ok(text
+            .split('\n')
+            .filter(|l| !l.is_empty())
+            .take(limit)
+            .map(str::to_owned)
+            .collect());
+    }
     // A text match can be in the subject, author, ref or hash. Keep only
     // the requested page in memory even when scanning the full history.
     let mut child = cmd
@@ -331,14 +583,16 @@ fn log_lines(a: &Value) -> Result<Vec<String>, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(err)?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
+    let stdout = child.stdout.take().ok_or("Missing git log stdout")?;
+    let stderr = child.stderr.take().ok_or("Missing git log stderr")?;
     let errors = std::thread::spawn(move || {
         use std::io::Read;
         let mut bytes = Vec::new();
         let _ = BufReader::new(stderr).read_to_end(&mut bytes);
         bytes
     });
+    let query_ascii = query.is_ascii();
+    let query_bytes = query.as_bytes();
     let mut lines = Vec::new();
     let mut stopped = false;
     let mut failure = None;
@@ -354,14 +608,19 @@ fn log_lines(a: &Value) -> Result<Vec<String>, String> {
             failure = Some("Cancelled".to_owned());
             break;
         }
-        let line = String::from_utf8_lossy(&bytes);
-        if query.is_empty()
-            || line
-                .split('\x1f')
+        let matched = if query_ascii {
+            bytes
+                .split(|&b| b == 0x1f)
+                .enumerate()
+                .any(|(i, field)| i != 1 && find_ascii_ci(field, query_bytes).is_some())
+        } else {
+            let line = String::from_utf8_lossy(&bytes);
+            line.split('\x1f')
                 .enumerate()
                 .any(|(i, v)| i != 1 && v.to_lowercase().contains(&query))
-        {
-            lines.push(line.into_owned());
+        };
+        if matched {
+            lines.push(utf8_lossy(bytes));
             if lines.len() >= limit {
                 stopped = true;
                 break;
@@ -552,7 +811,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
     let g = |args: &[&str]| git(p, args);
     match s(a, "op") {
         "branchAction" => branch_action(a),
-        "root" => Ok(json!(g(&["rev-parse", "--show-toplevel"])?.trim_end())),
+        "root" => Ok(json!(find_git_root(p)?)),
         "branches" => {
             let refs = g(&[
                 "for-each-ref",
@@ -578,7 +837,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
         }
         "authors" => {
             let mut args = vec!["shortlog", "-sne", "--all"];
-            if g(&["rev-parse", "--verify", "HEAD"]).is_ok() {
+            if needs_head_arg(p) {
                 args.push("HEAD")
             }
             let mut seen = std::collections::HashSet::new();
@@ -674,8 +933,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
         }
         "diff" => {
             let left = s(a, "left");
-            let old = snapshot(p, left, f)?;
-            let new = (left != rev).then(|| snapshot(p, rev, f)).transpose()?;
+            let (old, new) = diff_snapshots(p, left, rev, f)?;
             diff(old, new, a["ignore"] == true, a["fold"] == true)
         }
         "markers" => {
@@ -748,5 +1006,83 @@ mod tests {
         let d = diff("🦀 old", "🦀 new", false, false).unwrap();
         assert_eq!(d[2][1], json!([[0, 3, 3]]));
         assert!(d[3][0].as_str().unwrap().contains("⏎̸"));
+    }
+
+    #[test]
+    fn ignore_ws_matches_unicode_and_ascii() {
+        assert_eq!(IgnoreWs("  a\tb\x0bc \r\n"), IgnoreWs("abc"));
+        assert_eq!(IgnoreWs("\u{00A0}café\u{2003}x"), IgnoreWs("caféx"));
+        assert_ne!(IgnoreWs("a b"), IgnoreWs("a c"));
+    }
+
+    #[test]
+    fn root_and_batch_diff_snapshots() {
+        let dir = std::env::temp_dir().join(format!("pe-{}-gitbatch", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub/deep")).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("/usr/bin/git")
+                .current_dir(&dir)
+                .args([
+                    "-c",
+                    "user.name=Tester",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        fs::write(dir.join("bin.dat"), b"abc\0def").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "first"]);
+        let c1 = run_git(&["rev-parse", "HEAD"]);
+        fs::write(dir.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+        run_git(&["commit", "-q", "-am", "second"]);
+        let c2 = run_git(&["rev-parse", "HEAD"]);
+        fs::write(dir.join("a.txt"), "one\nTWO\nthree\nlocal\n").unwrap();
+
+        let expected_root = fs::canonicalize(&dir).unwrap().to_str().unwrap().to_owned();
+        assert_eq!(find_git_root(dir.to_str().unwrap()).unwrap(), expected_root);
+        assert_eq!(
+            find_git_root(dir.join("sub/deep").to_str().unwrap()).unwrap(),
+            expected_root
+        );
+        // Inside `.git` should still match git's behavior (error for --show-toplevel inside .git)
+        assert!(find_git_root(dir.join(".git").to_str().unwrap()).is_err());
+
+        // Attached branch does not need explicit HEAD with --all
+        assert!(!needs_head_arg(dir.to_str().unwrap()));
+
+        // Two git revisions fetched in one batch
+        let d = run(&json!({"op":"diff","p":dir,"left":c1,"rev":c2,"file":"a.txt"})).unwrap();
+        assert_eq!(d[2][0], "one\ntwo\n");
+        assert_eq!(d[3][0], "one\nTWO\nthree\n");
+
+        // Git revision vs local file
+        let d = run(&json!({"op":"diff","p":dir,"left":c2,"rev":"local","file":"a.txt"})).unwrap();
+        assert_eq!(d[3][0], "one\nTWO\nthree\nlocal\n");
+
+        // Missing file in git rev returns empty string
+        let d = run(&json!({"op":"diff","p":dir,"left":c1,"rev":c2,"file":"missing.txt"})).unwrap();
+        assert_eq!(d[2][0], "");
+        assert_eq!(d[3][0], "");
+
+        // Binary blob returns Binary file error
+        assert!(run(&json!({"op":"diff","p":dir,"left":c1,"rev":c2,"file":"bin.dat"})).is_err());
+
+        // Detached HEAD needs HEAD arg
+        run_git(&["switch", "--detach", "-q"]);
+        assert!(needs_head_arg(dir.to_str().unwrap()));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -20,9 +20,9 @@ while read -r sha tag <&3; do
       cargo test --release
     fi
     mkdir -p build
-    swift Icon.swift
     app="build/image/PE.app"
     mkdir -p "$app/Contents/"{Resources,MacOS}
+    swift Icon.swift "$app/Contents/Resources/Icon.icns"
     cp Info.plist "$app/Contents/"
     plist="$app/Contents/Info.plist"
     plutil -insert PECommit -string "$sha" "$plist"
@@ -34,7 +34,6 @@ while read -r sha tag <&3; do
       echo "Invalid PE version for run $GITHUB_RUN_NUMBER" >&2
       exit 1
     fi
-    iconutil -c icns build/Icon.iconset -o "$app/Contents/Resources/Icon.icns"
     exe="$app/Contents/MacOS/PE"
     if [[ $reuse == yes ]]; then
       cp "$RUNNER_TEMP/pe-universal" "$exe"
@@ -43,8 +42,9 @@ while read -r sha tag <&3; do
         arch=${target%%-apple-*}
         if [[ $arch == aarch64 ]]; then arch=arm64; fi
         cargo build --locked --release --target "$target"
-        swiftc -O -whole-module-optimization -swift-version 5 -target "$arch-apple-macosx15.0" Mac/*.swift \
+        swiftc -Osize -whole-module-optimization -Xlinker -dead_strip -swift-version 5 -target "$arch-apple-macosx15.0" Mac/*.swift \
           -L "$CARGO_TARGET_DIR/$target/release" -leditor -framework AppKit -o "build/$arch"
+        strip "build/$arch"
       done
       lipo -create build/arm64 build/x86_64 -output "$exe"
       cp "$exe" "$RUNNER_TEMP/pe-universal"

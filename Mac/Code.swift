@@ -5,10 +5,25 @@ let palette = [ink, C(0x7d8794), C(0x90b77c), C(0x78b5da), C(0xee985a), C(0xe2c1
   _ input: UnsafePointer<UInt8>, _ length: Int, _ output: UnsafeMutablePointer<UInt32>,
   _ capacity: Int
 ) -> Int
-class Code: NSTextView, NSTextStorageDelegate {
+final class Code: NSTextView, NSTextStorageDelegate {
   // All text rendering runs on the main thread. Each pass copies only typed triples.
   private static var scratch = [UInt32](repeating: 0, count: 16000 * 3)
+  private static let lineNumberColor = C(0x747e8a)
+  private static let currentLineColor = C(0x292d33)
+  private static let diffActiveLineColor = C.white.withAlphaComponent(0.075)
+  private static let highlightFillColor = C(0x6387ac).withAlphaComponent(0.45)
+  private static let diffCaretColor = C(0xe6e8ec)
   private var loadingText = false
+  private var usesCRLF = false
+  private var skipColorize = true
+  private var lastEditedRange: NSRange?
+  private var editNeedsFullColorize = false
+  private var sawShouldChange = false
+  private var cachedMetricSize: CGFloat = -1
+  private var cachedNumberAttrs: [NSAttributedString.Key: Any] = [:]
+  private var cachedSelectedNumberAttrs: [NSAttributedString.Key: Any] = [:]
+  private var cachedDigitWidth: CGFloat = 0
+  private var cachedIndentWidth: CGFloat = 0
   private(set) var paneZoom = PaneZoom(.editor)
   var textSize: CGFloat { paneZoom.size }
   var starts = [0], numbers = DiffNumbers(), markers = Set<Int>(), offset = 0, stack = [NSRange](),
@@ -18,14 +33,29 @@ class Code: NSTextView, NSTextStorageDelegate {
   var mapping = DiffLines()
   var focusChanged: (() -> Void)?
   var pageMove: ((Int) -> Void)?
-  var file = ""
+  var file = "" {
+    didSet {
+      if file.isEmpty {
+        skipColorize = true
+      } else {
+        let ext = file.ns.pathExtension.lowercased()
+        skipColorize = ext == "txt" || ext == "log"
+      }
+    }
+  }
   var blame: Blame?
   var gutter: CGFloat {
     if inDiff { return 10 }
+    var n = offset + starts.count
+    var digits = 1
+    while n >= 10 {
+      n /= 10
+      digits += 1
+    }
     return blameWidth
       + max(
         offset > 99999 ? 92 : 66,
-        CGFloat(String(offset + starts.count).count + 2) * textSize * 0.65 + 16)
+        CGFloat(digits + 2) * textSize * 0.65 + 16)
   }
   var body: NSString { (textStorage?.mutableString ?? NSMutableString()) }
   var observer: NSObjectProtocol?
@@ -50,6 +80,7 @@ class Code: NSTextView, NSTextStorageDelegate {
     if v.inDiff {
       v.isSelectable = true
       s.scrollerStyle = .overlay
+      v.defaultParagraphStyle = v.diffParagraphStyle
     }
     v.insertionPointColor = .white
     v.isAutomaticQuoteSubstitutionEnabled = false
@@ -67,6 +98,7 @@ class Code: NSTextView, NSTextStorageDelegate {
     v.textContainer?.containerSize = NSSize(width: 1e8, height: 1e9)
     v.textContainerInset = NSSize(width: v.gutter, height: 9)
     v.layoutManager?.allowsNonContiguousLayout = true
+    if v.inDiff || role == .preview { v.layoutManager?.backgroundLayoutEnabled = false }
     v.usesFindBar = true
     v.isIncrementalSearchingEnabled = true
     s.documentView = v
@@ -92,41 +124,119 @@ class Code: NSTextView, NSTextStorageDelegate {
     enclosingScrollView?.hasHorizontalScroller = !on
     needsDisplay = true
   }
-  func load(_ text: String) {
+  func load(_ text: String, colorizeNow: Bool = true) {
     loadingText = true
+    usesCRLF = false
+    lastEditedRange = nil
+    editNeedsFullColorize = false
+    sawShouldChange = false
+    let hadFolds = !folds.isEmpty
     folds = []
     stack = []
     highlights = []
     textContainerInset = NSSize(width: gutter, height: 9)
-    if inDiff, let storage = textStorage, !text.isEmpty {
-      storage.setAttributedString(NSAttributedString(string: text, attributes: [
-        .font: mono(textSize), .foregroundColor: ink, .paragraphStyle: diffParagraphStyle
-      ]))
+    let face = mono(textSize)
+    if inDiff {
+      let style = diffParagraphStyle
+      defaultParagraphStyle = style
+      typingAttributes = [.font: face, .foregroundColor: ink, .paragraphStyle: style]
     } else {
-      string = text
-      font = mono(textSize)
-      textColor = ink
+      typingAttributes = [.font: face, .foregroundColor: ink]
+    }
+    string = text
+    if hadFolds, let storage = textStorage, storage.length > 0 {
+      storage.setAttributes(typingAttributes, range: NSRange(location: 0, length: storage.length))
     }
     setSelectedRange(NSRange(location: 0, length: 0))
     undoManager?.removeAllActions(withTarget: self)
     starts = [0]
-    if inDiff { starts.reserveCapacity(mapping.count + 1) }
+    starts.reserveCapacity(inDiff ? mapping.count + 1 : max(64, text.utf8.count / 40))
     appendBreaks(text, offset: 0, to: &starts)
     lastRange = nil
     loadingText = false
-    colorize()
+    if colorizeNow { colorize() }
     needsDisplay = true
   }
   private func appendBreaks(_ text: String, offset: Int, to result: inout [Int]) {
-    var i = offset
     var source = text
     source.withUTF8 { bytes in
+      guard let base = bytes.baseAddress, !bytes.isEmpty else { return }
+      let count = bytes.count
+      var ascii = true
+      var p = 0
+      let raw = UnsafeRawPointer(base)
+      while p + 8 <= count {
+        if (raw.loadUnaligned(fromByteOffset: p, as: UInt64.self) & 0x8080_8080_8080_8080) != 0 {
+          ascii = false
+          break
+        }
+        p += 8
+      }
+      if ascii {
+        while p < count {
+          if base[p] >= 128 {
+            ascii = false
+            break
+          }
+          p += 1
+        }
+      }
+      if ascii {
+        var pos = 0
+        while pos < count, let hit = memchr(base + pos, 10, count - pos) {
+          let nl = raw.distance(to: hit)
+          if nl > 0 && base[nl - 1] == 13 { usesCRLF = true }
+          result.append(offset + nl + 1)
+          pos = nl + 1
+        }
+        return
+      }
+      var i = offset
+      var prev: UInt8 = 0
       for byte in bytes {
         if byte < 128 || byte >= 192 { i += 1 }
         if byte >= 240 { i += 1 }
-        if byte == 10 { result.append(i) }
+        if byte == 10 {
+          if prev == 13 { usesCRLF = true }
+          result.append(i)
+        }
+        prev = byte
       }
     }
+  }
+  override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+    let ok = super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
+    if ok && !loadingText {
+      sawShouldChange = true
+      if !folds.isEmpty || lastRange == nil || affectedCharRange.length > 512 {
+        editNeedsFullColorize = true
+      } else {
+        if affectedCharRange.length > 0 && NSMaxRange(affectedCharRange) <= body.length {
+          let len = affectedCharRange.length
+          withUnsafeTemporaryAllocation(of: unichar.self, capacity: len) { buf in
+            body.getCharacters(buf.baseAddress!, range: affectedCharRange)
+            for idx in 0..<len where buf[idx] == 47 || buf[idx] == 42 {
+              editNeedsFullColorize = true
+              break
+            }
+          }
+        }
+        if !editNeedsFullColorize, let rep = replacementString {
+          if rep.utf16.count > 512 {
+            editNeedsFullColorize = true
+          } else {
+            var copy = rep
+            copy.withUTF8 { bytes in
+              for b in bytes where b == 47 || b == 42 {
+                editNeedsFullColorize = true
+                break
+              }
+            }
+          }
+        }
+      }
+    }
+    return ok
   }
   func textStorage(
     _ storage: NSTextStorage, didProcessEditing mask: NSTextStorageEditActions,
@@ -142,6 +252,19 @@ class Code: NSTextView, NSTextStorageDelegate {
     }
     if delta != 0 { for j in after..<starts.count { starts[j] += delta } }
     if first != after || !inserted.isEmpty { starts.replaceSubrange(first..<after, with: inserted) }
+    if var old = lastRange {
+      if edited.location >= old.location && edited.location <= NSMaxRange(old) {
+        old.length = max(0, min(storage.length - old.location, old.length + delta))
+        lastRange = old
+      } else {
+        editNeedsFullColorize = true
+      }
+    }
+    if let prev = lastEditedRange {
+      lastEditedRange = NSUnionRange(prev, edited)
+    } else {
+      lastEditedRange = edited
+    }
   }
   func line(_ pos: Int) -> Int {
     var lo = 0
@@ -167,8 +290,8 @@ class Code: NSTextView, NSTextStorageDelegate {
   }
   var lastRange: NSRange?
   func colorize() {
-    guard !loadingText, let lm = layoutManager, let tc = textContainer, body.length > 0,
-      visibleRect.height > 0
+    guard !loadingText, !skipColorize, let lm = layoutManager, let tc = textContainer,
+      body.length > 0, visibleRect.height > 0
     else { return }
     let g = lm.glyphRange(forBoundingRect: visibleRect, in: tc)
     let r = lm.characterRange(forGlyphRange: g, actualGlyphRange: nil)
@@ -186,7 +309,9 @@ class Code: NSTextView, NSTextStorageDelegate {
         forCharacterRange: NSIntersectionRange(previous, NSRange(location: 0, length: body.length)))
     }
     lastRange = region
-    if ["txt", "log"].contains(file.ns.pathExtension.lowercased()) { return }
+    applyTokens(in: region, layoutManager: lm)
+  }
+  private func applyTokens(in region: NSRange, layoutManager lm: NSLayoutManager) {
     var t = body.substring(with: region)
     let count = t.withUTF8 { bytes in
       Self.scratch.withUnsafeMutableBufferPointer { dest in
@@ -195,6 +320,7 @@ class Code: NSTextView, NSTextStorageDelegate {
     }
     let colors = inDiff ? diffInk : palette
     let length = body.length
+    let start = region.location
     for i in stride(from: 0, to: count, by: 3) {
       let span = NSRange(location: start + Int(Self.scratch[i]), length: Int(Self.scratch[i + 1]))
       if NSMaxRange(span) <= length {
@@ -203,18 +329,63 @@ class Code: NSTextView, NSTextStorageDelegate {
       }
     }
   }
+  private func colorizeLines(_ edited: NSRange) -> Bool {
+    guard !loadingText, !skipColorize, let lm = layoutManager, body.length > 0 else { return true }
+    let bodyLen = body.length
+    let loc = min(edited.location, bodyLen)
+    let endLoc = min(NSMaxRange(edited), bodyLen)
+    let firstLine = line(loc)
+    let lastLine = endLoc < bodyLen ? line(endLoc) : (starts.count - 1)
+    let start = starts[firstLine]
+    let end = lastLine + 1 < starts.count ? starts[lastLine + 1] : bodyLen
+    let len = end - start
+    guard len >= 0, len <= 8192 else { return false }
+    if start > 0,
+      let prevColor = lm.temporaryAttribute(
+        .foregroundColor, atCharacterIndex: start - 1, effectiveRange: nil) as? C,
+      prevColor == (inDiff ? diffInk[1] : palette[1])
+    {
+      return false
+    }
+    let region = NSRange(location: start, length: len)
+    if len > 0 {
+      var hasBlockChar = false
+      withUnsafeTemporaryAllocation(of: unichar.self, capacity: len) { buf in
+        body.getCharacters(buf.baseAddress!, range: region)
+        for idx in 0..<len where buf[idx] == 47 || buf[idx] == 42 {
+          hasBlockChar = true
+          break
+        }
+      }
+      if hasBlockChar { return false }
+    }
+    lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: region)
+    if len > 0 { applyTokens(in: region, layoutManager: lm) }
+    return true
+  }
   override func didChangeText() {
-    if !folds.isEmpty { font = mono(textSize) }
+    let hadFolds = !folds.isEmpty
+    if hadFolds { font = mono(textSize) }
+    let edited = lastEditedRange
+    let needFull =
+      !sawShouldChange || editNeedsFullColorize || hadFolds || lastRange == nil || edited == nil
+    lastEditedRange = nil
+    editNeedsFullColorize = false
+    sawShouldChange = false
+    stack = []
+    folds = []
+    highlights = []
+    super.didChangeText()
+    if !needFull, let edited, colorizeLines(edited) {
+      needsDisplay = true
+      return
+    }
     if let old = lastRange, old.location < body.length {
       layoutManager?.removeTemporaryAttribute(
         .foregroundColor,
         forCharacterRange: NSIntersectionRange(old, NSRange(location: 0, length: body.length)))
     }
     lastRange = nil
-    stack = []
-    folds = []
-    highlights = []
-    super.didChangeText()
     colorize()
     needsDisplay = true
   }
@@ -236,27 +407,38 @@ class Code: NSTextView, NSTextStorageDelegate {
     if inDiff, window?.firstResponder === self, numbers.indices.contains(caretLine),
       let caret = caretRect, rect.intersects(caret)
     {
-      C(0xe6e8ec).setFill()
+      Self.diffCaretColor.setFill()
       caret.insetBy(dx: 0, dy: 1).fill()
     }
+  }
+  private func ensureDrawMetrics() {
+    guard cachedMetricSize != textSize else { return }
+    cachedMetricSize = textSize
+    let numberFont = mono(max(8, textSize - 2))
+    cachedNumberAttrs = [.font: numberFont, .foregroundColor: Self.lineNumberColor]
+    cachedSelectedNumberAttrs = [.font: numberFont, .foregroundColor: ink]
+    cachedDigitWidth = ("0" as NSString).size(withAttributes: cachedNumberAttrs).width
+    cachedIndentWidth = (" " as NSString).size(withAttributes: [.font: mono(textSize)]).width
   }
   override func drawBackground(in rect: R) {
     super.drawBackground(in: rect)
     guard let lm = layoutManager, let tc = textContainer, body.length > 0 else { return }
+    ensureDrawMetrics()
     let origin = textContainerOrigin
     let glyphs = lm.glyphRange(forBoundingRect: rect.offsetBy(dx: 0, dy: -origin.y), in: tc)
     let visible = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
     let first = line(visible.location)
     let gx = visibleRect.minX
     let gutterWidth = gutter
-    let numberFont = mono(max(8, textSize - 2))
-    let numberColor = C(0x747e8a)
-    let indentWidth =
-      isEditable ? (" " as NSString).size(withAttributes: [.font: mono(textSize)]).width : 0
+    let indentWidth = isEditable ? cachedIndentWidth : 0
+    let digitWidth = cachedDigitWidth
+    let numberAttrs = cachedNumberAttrs
+    let selectedNumberAttrs = cachedSelectedNumberAttrs
     let selected = line(selectedRange().location)
     let body = self.body
+    let bodyLength = body.length
     var i = first
-    while i < starts.count && starts[i] < body.length {
+    while i < starts.count && starts[i] < bodyLength {
       let g = lm.glyphIndexForCharacter(at: starts[i])
       let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
       let y = frag.minY + origin.y
@@ -269,51 +451,60 @@ class Code: NSTextView, NSTextStorageDelegate {
           R(x: 0, y: y, width: bounds.width, height: frag.height).fill()
         }
       } else if i == selected && isEditable {
-        C(0x292d33).setFill()
+        Self.currentLineColor.setFill()
         R(x: 0, y: y, width: bounds.width, height: frag.height).fill()
       }
       if inDiff {
         if i == selected && window?.firstResponder === self {
-          C.white.withAlphaComponent(0.075).setFill()
+          Self.diffActiveLineColor.setFill()
           R(x: 0, y: y, width: bounds.width, height: frag.height).fill()
         }
         i += 1
         continue
       }
       let l = numbers.indices.contains(i) ? numbers[i] : offset + i + 1
-      let str = l == 0 ? "" : "\(l)"
-      let attrs: [NSAttributedString.Key: Any] = [
-        .font: numberFont, .foregroundColor: i == selected ? ink : numberColor,
-      ]
       base.setFill()
       R(x: gx, y: y, width: gutterWidth, height: frag.height).fill()
       if let blame { drawBlame(blame, line: i, first: first, x: gx, y: y, height: frag.height) }
-      str.draw(
-        at: NSPoint(x: gx + gutterWidth - 14 - str.size(withAttributes: attrs).width, y: y + 1),
-        withAttributes: attrs)
+      if l != 0 {
+        let str = "\(l)"
+        let attrs = i == selected ? selectedNumberAttrs : numberAttrs
+        str.draw(
+          at: NSPoint(x: gx + gutterWidth - 14 - CGFloat(str.count) * digitWidth, y: y + 1),
+          withAttributes: attrs)
+      }
       if markers.contains(i + 1) {
         accent.setFill()
         R(x: gx + gutterWidth - 5, y: y, width: 3, height: frag.height).fill()
       }
       if isEditable {
-        var j = starts[i]
-        while j < body.length && j < starts[i] + 120 && body.character(at: j) == 32 { j += 1 }
-        for depth in stride(from: 4, through: min(j - starts[i], 120), by: 4) {
-          edge.setFill()
-          R(
-            x: origin.x + 5 + CGFloat(depth) * indentWidth, y: y,
-            width: 0.5,
-            height: frag.height
-          ).fill()
+        let lineStart = starts[i]
+        let count = min(120, bodyLength - lineStart)
+        if count >= 4 {
+          var spaces = 0
+          withUnsafeTemporaryAllocation(of: unichar.self, capacity: count) { buf in
+            body.getCharacters(buf.baseAddress!, range: NSRange(location: lineStart, length: count))
+            while spaces < count && buf[spaces] == 32 { spaces += 1 }
+          }
+          if spaces >= 4 {
+            edge.setFill()
+            for depth in stride(from: 4, through: spaces, by: 4) {
+              R(
+                x: origin.x + 5 + CGFloat(depth) * indentWidth, y: y,
+                width: 0.5,
+                height: frag.height
+              ).fill()
+            }
+          }
         }
       }
       i += 1
     }
     for h in highlights
-    where NSMaxRange(h) <= body.length && NSIntersectionRange(h, visible).length > 0 {
+    where NSMaxRange(h) <= bodyLength && NSIntersectionRange(h, visible).length > 0 {
       let gr = lm.glyphRange(forCharacterRange: h, actualCharacterRange: nil)
       if NSIntersectionRange(gr, glyphs).length > 0 {
-        C(0x6387ac).withAlphaComponent(0.45).setFill()
+        Self.highlightFillColor.setFill()
         lm.boundingRect(forGlyphRange: gr, in: tc).offsetBy(dx: origin.x, dy: origin.y).fill()
       }
     }
@@ -332,19 +523,21 @@ class Code: NSTextView, NSTextStorageDelegate {
     }
     super.scrollWheel(with: event)
   }
-  let pairs: [String: String] = ["(": ")", "[": "]", "{": "}", "\"": "\"", "'": "'"]
+  private static let pairs: [String: String] = [
+    "(": ")", "[": "]", "{": "}", "\"": "\"", "'": "'",
+  ]
   override func insertText(_ string: Any, replacementRange: NSRange) {
     if isEditable, let t = string as? String, t.count == 1,
       replacementRange.location == NSNotFound || replacementRange == selectedRange()
     {
       let r = selectedRange()
-      if r.length == 0 && r.location < body.length && pairs.values.contains(t)
+      if r.length == 0 && r.location < body.length && Self.pairs.values.contains(t)
         && body.substring(with: NSRange(location: r.location, length: 1)) == t
       {
         setSelectedRange(NSRange(location: r.location + 1, length: 0))
         return
       }
-      if let end = pairs[t],
+      if let end = Self.pairs[t],
         t != "'" || r.length > 0 || r.location == 0 || body.character(at: r.location - 1) == 32
       {
         super.insertText(t + body.substring(with: r) + end, replacementRange: r)
@@ -361,8 +554,7 @@ class Code: NSTextView, NSTextStorageDelegate {
     let indent = String(prefix.prefix { $0 == " " || $0 == "\t" })
     let extra = prefix.last.map { "{[:(".contains($0) } ?? false
     insertText(
-      (body.range(of: "\r\n").location == NSNotFound ? "\n" : "\r\n") + indent
-        + (extra ? "    " : ""), replacementRange: r)
+      (usesCRLF ? "\r\n" : "\n") + indent + (extra ? "    " : ""), replacementRange: r)
   }
   func enclosing(_ pos: Int, _ end: Int) -> NSRange? {
     let text = body
@@ -449,24 +641,27 @@ class Code: NSTextView, NSTextStorageDelegate {
     }
   }
   func occurrences() {
-    highlights = []
-    needsDisplay = true
+    var next = [NSRange]()
     let r = selectedRange()
     if r.length > 0 && r.length < 128 && NSMaxRange(r) <= body.length {
       let t = body.substring(with: r)
       var pos = max(0, r.location - 10000)
       let end = min(body.length, r.location + 10000)
-      while pos < end && highlights.count < 300 {
+      while pos < end && next.count < 300 {
         let x = body.range(
           of: t, options: .literal, range: NSRange(location: pos, length: end - pos))
         if x.location == NSNotFound { break }
-        highlights.append(x)
+        next.append(x)
         pos = NSMaxRange(x)
       }
     } else if let b = enclosing(r.location, r.location) {
-      highlights = [
+      next = [
         NSRange(location: b.location, length: 1), NSRange(location: NSMaxRange(b) - 1, length: 1),
       ]
+    }
+    if next != highlights {
+      highlights = next
+      needsDisplay = true
     }
   }
   func duplicate() {
@@ -504,7 +699,10 @@ extension Code {
     textStorage?.addAttribute(
       .font, value: mono(textSize), range: NSRange(location: 0, length: body.length))
     textContainerInset = NSSize(width: gutter, height: 9)
-    if inDiff { spaceDiffLines() }
+    if inDiff {
+      defaultParagraphStyle = diffParagraphStyle
+      spaceDiffLines()
+    }
     for f in folds where NSMaxRange(f) <= body.length {
       textStorage?.addAttribute(.font, value: mono(0.01), range: f)
     }

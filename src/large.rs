@@ -20,7 +20,7 @@ fn scan(p: &str, w: Weak<Mutex<Index>>) -> Result<(), String> {
     let mut buf = vec![0; 1024 * 1024];
     let (mut start, mut line) = {
         let Some(a) = w.upgrade() else { return Ok(()) };
-        let g = a.lock().unwrap();
+        let g = a.lock().unwrap_or_else(|e| e.into_inner());
         (g.bytes, g.lines)
     };
     file.seek(SeekFrom::Start(start)).map_err(err)?;
@@ -37,7 +37,7 @@ fn scan(p: &str, w: Weak<Mutex<Index>>) -> Result<(), String> {
                 points.push(start + i as u64 + 1)
             }
         }
-        let mut g = a.lock().unwrap();
+        let mut g = a.lock().unwrap_or_else(|e| e.into_inner());
         g.checkpoints.extend_from_slice(&points);
         g.lines = line;
         start += n as u64;
@@ -46,7 +46,7 @@ fn scan(p: &str, w: Weak<Mutex<Index>>) -> Result<(), String> {
     Ok(())
 }
 pub fn run(op: &str, p: &str, id: &str, arg: &Value) -> Result<Value, String> {
-    let mut map = MAP.lock().unwrap();
+    let mut map = MAP.lock().unwrap_or_else(|e| e.into_inner());
     if op == "drop" {
         map.remove(id);
         return Ok(json!(true));
@@ -61,7 +61,7 @@ pub fn run(op: &str, p: &str, id: &str, arg: &Value) -> Result<Value, String> {
         std::thread::spawn(move || {
             let r = scan(&path, w.clone());
             if let Some(a) = w.upgrade() {
-                let mut i = a.lock().unwrap();
+                let mut i = a.lock().unwrap_or_else(|e| e.into_inner());
                 i.busy = false;
                 i.error = r.err().unwrap_or_default()
             }

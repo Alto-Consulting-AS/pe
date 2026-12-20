@@ -8,7 +8,7 @@ final class ActionPalette: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
   }
   let win = makeWindow("Search", 850, 605)
   let layoutID = "search.tabs"
-  private let underline = NSView(), separator = NSView()
+  private let underline = NSView(), separator = Surface()
   private static let symbols = [
     "PE": "app", "File": "folder", "Edit": "pencil", "View": "textformat.size",
     "Navigate": "arrow.triangle.turn.up.right.diamond", "Git": "arrow.triangle.branch",
@@ -25,10 +25,9 @@ final class ActionPalette: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
   let query = NSSearchField(), results = List(.findAction, base), status = label()
   weak var owner: NSWindow?
   private struct Entry {
-    let name, section, hint, aliases: String
+    let name, nameLower, section, hint, aliases, searchableLower: String
     let run: () -> Void
-    var historyID: String { section + "\u{1f}" + name }
-    var searchable: String { [name, section, hint, aliases].joined(separator: " ") }
+    let historyID: String
   }
   private var entries = [Entry]()
   private let historyKey = "search.recentActions"
@@ -40,7 +39,71 @@ final class ActionPalette: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
     _ name: String, _ section: String, _ hint: String = "", aliases: String = "",
     _ run: @escaping () -> Void
   ) {
-    entries.append(Entry(name: name, section: section, hint: hint, aliases: aliases, run: run))
+    let searchable = "\(name) \(section) \(hint) \(aliases)".lowercased()
+    entries.append(
+      Entry(
+        name: name, nameLower: name.lowercased(), section: section, hint: hint, aliases: aliases,
+        searchableLower: searchable, run: run, historyID: section + "\u{1f}" + name))
+  }
+
+  private final class ActionRowCell: NSTableCellView {
+    static let reuseID = NSUserInterfaceItemIdentifier("ActionRowCell")
+    let icon = NSImageView()
+    let name = label("", ink)
+    let hint = label("")
+    let section = label("")
+    private var zoomSize: CGFloat = 13
+    private var zoomLabelSize: CGFloat = 12
+    private var hasHint = false
+
+    override init(frame: NSRect) {
+      super.init(frame: frame)
+      identifier = Self.reuseID
+      name.lineBreakMode = .byTruncatingTail
+      hint.alignment = .right
+      section.alignment = .right
+      add(icon, name, hint, section)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(_ row: Row, zoom: PaneZoom) {
+      let title = row.str(0)
+      let hintStr = row.str(2)
+      let sectionStr = row.str(3)
+      zoomSize = zoom.size
+      zoomLabelSize = zoom.labelSize
+      hasHint = !hintStr.isEmpty
+      let symbol = title == "Restart PE" ? "arrow.clockwise" : ActionPalette.symbols[sectionStr] ?? "command"
+      icon.image = symbolImage(symbol, pointSize: zoom.labelSize, weight: .regular)
+      icon.contentTintColor = title == "Restart PE" ? accent : muted
+      name.stringValue = title
+      name.font = uiFont(zoom.size + 1)
+      name.toolTip = title
+      hint.stringValue = hintStr
+      hint.font = uiFont(zoom.labelSize)
+      hint.textColor = hintStr == "ON" ? accent : muted
+      section.stringValue = sectionStr
+      section.font = hint.font
+      needsLayout = true
+    }
+
+    override func layout() {
+      super.layout()
+      let iconSize = zoomSize + 5
+      let start = iconSize + 20
+      let hintWidth: CGFloat = hasHint ? max(88, ceil(hint.intrinsicContentSize.width) + 10) : 0
+      let sectionWidth = min(zoomLabelSize * 11, bounds.width * 0.27)
+      section.isHidden = bounds.width < zoomSize * 25
+      let sectionX = bounds.width - 14 - (section.isHidden ? 0 : sectionWidth)
+      let hintX = sectionX - hintWidth - 14
+      func center(_ height: CGFloat) -> CGFloat { floor((bounds.height - height) / 2) }
+      icon.place(10, center(iconSize), iconSize, iconSize)
+      let line = ceil(name.intrinsicContentSize.height)
+      let small = ceil(section.intrinsicContentSize.height)
+      name.place(start, center(line), hintX - start - 10, line)
+      hint.place(hintX, center(small), hintWidth, small)
+      section.place(sectionX, center(small), sectionWidth, small)
+    }
   }
 
   override init() {
@@ -48,14 +111,14 @@ final class ActionPalette: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
     win.delegate = self
     let view = Surface()
     win.contentView = view
-    view.bg(chrome)
+    view.fillColor = chrome
     for item in Tab.allCases {
       let button = Button(item.rawValue) { [weak self] in self?.selectTab(item) }
       button.toolTip = [Tab.classes: "⌘O", .files: "⌃⌘O", .actions: "⇧⌘A"][item]
       buttons.append(button)
       view.addSubview(button)
     }
-    separator.bg(C(0x46494e))
+    separator.fillColor = C(0x46494e)
     underline.bg(accent)
     view.add(separator, underline, query, results, status)
     view.resize = { [weak self, weak view] in
@@ -87,53 +150,27 @@ final class ActionPalette: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
     status.alignment = .center
     results.render = { [weak self] _, row in
       guard let zoom = self?.results.zoom else { return NSView() }
-      let cell = Surface()
-      let name = label(row.str(0), ink)
-      let hint = label(row.str(2))
-      let section = label(row.str(3))
-      let icon = NSImageView()
-      let symbol =
-        row.str(0) == "Restart PE" ? "arrow.clockwise" : Self.symbols[row.str(3)] ?? "command"
-      icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-      icon.contentTintColor = row.str(0) == "Restart PE" ? accent : muted
-      icon.symbolConfiguration = .init(pointSize: zoom.labelSize, weight: .regular)
-      name.font = .systemFont(ofSize: zoom.size + 1)
-      hint.font = .systemFont(ofSize: zoom.labelSize)
-      section.font = hint.font
-      name.lineBreakMode = .byTruncatingTail
-      name.toolTip = row.str(0)
-      if row.str(2) == "ON" { hint.textColor = accent }
-      hint.alignment = .right
-      section.alignment = .right
-      cell.add(icon, name, hint, section)
-      cell.resize = { [weak cell] in
-        guard let bounds = cell?.bounds else { return }
-        let iconSize = zoom.size + 5
-        let start = iconSize + 20
-        let hintWidth = row.str(2).isEmpty ? 0 : max(88, ceil(hint.intrinsicContentSize.width) + 10)
-        let sectionWidth = min(zoom.labelSize * 11, bounds.width * 0.27)
-        section.isHidden = bounds.width < zoom.size * 25
-        let sectionX = bounds.width - 14 - (section.isHidden ? 0 : sectionWidth)
-        let hintX = sectionX - hintWidth - 14
-        func center(_ height: CGFloat) -> CGFloat { floor((bounds.height - height) / 2) }
-        icon.place(10, center(iconSize), iconSize, iconSize)
-        let line = ceil(name.intrinsicContentSize.height)
-        let small = ceil(section.intrinsicContentSize.height)
-        name.place(start, center(line), hintX - start - 10, line)
-        hint.place(hintX, center(small), hintWidth, small)
-        section.place(sectionX, center(small), sectionWidth, small)
-      }
+      let cell = ActionRowCell(frame: .zero)
+      cell.configure(row, zoom: zoom)
+      return cell
+    }
+    results.reuse = { [weak self] table, _, row in
+      guard let zoom = self?.results.zoom else { return NSView() }
+      let cell =
+        (table.makeView(withIdentifier: ActionRowCell.reuseID, owner: nil) as? ActionRowCell)
+        ?? ActionRowCell(frame: .zero)
+      cell.configure(row, zoom: zoom)
       return cell
     }
     results.open = { [weak self] _ in self?.run() }
   }
   private func applyZoom() {
     for button in buttons {
-      button.font = .systemFont(ofSize: min(32, results.zoom.size + 1), weight: .medium)
+      button.font = uiFont(min(32, results.zoom.size + 1), .medium)
     }
-    query.font = .systemFont(ofSize: results.zoom.size + 2)
+    query.font = uiFont(results.zoom.size + 2)
     query.currentEditor()?.font = query.font
-    status.font = .systemFont(ofSize: results.zoom.labelSize)
+    status.font = uiFont(results.zoom.labelSize)
     win.contentView?.needsLayout = true
     win.contentView?.layoutSubtreeIfNeeded()
   }
@@ -174,11 +211,11 @@ final class ActionPalette: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
     }
   }
   func prepare(_ p: Project, _ window: NSWindow) {
-    removeFinder()
+    resetFinder(for: p)
     renderedQuery = nil
     project = p
     owner = window
-    entries.removeAll()
+    entries.removeAll(keepingCapacity: true)
     for group in NSApp.mainMenu?.items ?? [] {
       if let menu = group.submenu { collect(menu, menu.title) }
     }
@@ -268,10 +305,18 @@ final class ActionPalette: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
     selectTab(.actions)
   }
 
-  private func removeFinder() {
-    searchPanel?.cancelSearch()
-    searchPanel?.view.removeFromSuperview()
-    searchPanel = nil
+  private func resetFinder(for p: Project? = nil) {
+    guard let panel = searchPanel else { return }
+    panel.cancelSearch()
+    if let p {
+      panel.project = p
+      panel.directory.stringValue = p.root
+    }
+    if !panel.results.items.isEmpty { panel.results.items = [] }
+    if panel.preview.1.body.length > 0 { panel.preview.1.load("", colorizeNow: false) }
+    panel.source.stringValue = ""
+    panel.status.stringValue = ""
+    panel.view.isHidden = true
   }
 
   func selectTab(_ item: Tab) {
@@ -339,19 +384,22 @@ final class ActionPalette: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
     }
     guard renderedQuery != query.stringValue else { return }
     renderedQuery = query.stringValue
-    let words = query.stringValue.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    let words = query.stringValue.lowercased().split(whereSeparator: { $0.isWhitespace })
     let ranked: [Int]
     if words.isEmpty {
       let recent = recentActions
-      let ranks = entries.map { recent.firstIndex(of: $0.historyID) ?? recent.count }
+      var order = [String: Int](minimumCapacity: recent.count)
+      for (idx, id) in recent.enumerated() where order[id] == nil { order[id] = idx }
+      let fallback = recent.count
+      let ranks = entries.map { order[$0.historyID] ?? fallback }
       ranked = entries.indices.sorted { ranks[$0] < ranks[$1] }
     } else {
-      let prefix = words.joined(separator: " ").lowercased()
+      let prefix = words.joined(separator: " ")
       ranked = entries.indices.filter { i in
-        words.allSatisfy { entries[i].searchable.localizedCaseInsensitiveContains($0) }
+        let s = entries[i].searchableLower
+        return words.allSatisfy { s.contains($0) }
       }.sorted { i, j in
-        entries[i].name.lowercased().hasPrefix(prefix)
-          && !entries[j].name.lowercased().hasPrefix(prefix)
+        entries[i].nameLower.hasPrefix(prefix) && !entries[j].nameLower.hasPrefix(prefix)
       }
     }
     results.items = ranked.map { [entries[$0].name, $0, entries[$0].hint, entries[$0].section] }
@@ -385,7 +433,7 @@ final class ActionPalette: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
   private func finish() {
     saveLayout()
     trackingLayout = false
-    removeFinder()
+    resetFinder()
     results.items = []
     entries.removeAll()
   }

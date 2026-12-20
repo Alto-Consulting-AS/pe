@@ -26,6 +26,21 @@ final class LogChoices: NSViewController, NSSearchFieldDelegate, NSPopoverDelega
       text.toolTip = row.str(1)
       return text
     }
+    let choiceID = NSUserInterfaceItemIdentifier("LogChoiceCell")
+    list.reuse = { [weak self] table, _, row in
+      let checked = self?.selected.contains(row.str(0)) == true
+      let text: NSTextField
+      if let reused = table.makeView(withIdentifier: choiceID, owner: nil) as? NSTextField {
+        text = reused
+      } else {
+        text = label("", ink)
+        text.identifier = choiceID
+      }
+      text.stringValue = (checked ? "  ✓   " : "        ") + row.str(1)
+      text.textColor = checked ? accent : ink
+      text.toolTip = row.str(1)
+      return text
+    }
     list.table.target = self
     list.table.action = #selector(toggle)
     list.table.doubleAction = nil
@@ -96,7 +111,7 @@ final class LogFilters: Surface {
   private var widths: [CGFloat] = [86, 68, 69, 76]
   var minimumWidth: CGFloat { widths.reduce(60, +) }
   func setTextSize(_ size: CGFloat) {
-    let font = NSFont.systemFont(ofSize: size)
+    let font = uiFont(size)
     widths = [
       (branchButton, "Branch"), (userButton, "User"), (dateButton, "Date"), (pathButton, "Paths"),
     ].map { button, title in
@@ -127,18 +142,17 @@ final class LogFilters: Surface {
   }
   override init(frame: R) {
     super.init(frame: frame)
+    let chevron = symbolImage("chevron.down", pointSize: 9, weight: .medium)
+    let font14 = uiFont(14)
     for button in [branchButton, userButton, dateButton, pathButton] {
-      button.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
-        .withSymbolConfiguration(.init(pointSize: 9, weight: .medium))
+      button.image = chevron
       button.imagePosition = .imageTrailing
-      button.font = .systemFont(ofSize: 14)
+      button.font = font14
       button.cell?.lineBreakMode = .byTruncatingMiddle
       addSubview(button)
     }
-    sortButton.image = NSImage(
-      systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: "Commit order")
-    clearButton.image = NSImage(
-      systemSymbolName: "xmark.circle", accessibilityDescription: "Clear filters")
+    sortButton.image = symbolImage("arrow.up.arrow.down", pointSize: 13)
+    clearButton.image = symbolImage("xmark.circle", pointSize: 13)
     clearButton.toolTip = "Clear all filters"
     add(sortButton, clearButton)
   }

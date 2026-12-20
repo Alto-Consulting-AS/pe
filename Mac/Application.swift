@@ -97,8 +97,8 @@ extension Project {
     case "~h": fileHistory()
     case "diff": showDiff()
     case "@d": if focused === code { if code.isEditable { code.duplicate() } } else { showDiff() }
-    case "@c" where focused === log.table: copyText(log.item.str(0))
-    case "@c" where focused === files.table: copyText(files.item.str(0))
+    case "@c" where gitViewsLoaded && focused === log.table: copyText(log.item.str(0))
+    case "@c" where gitViewsLoaded && focused === files.table: copyText(files.item.str(0))
     case "@/" where code.isEditable: code.comment()
     case "~up": code.expand(false)
     case "~down": code.expand(true)
@@ -154,7 +154,7 @@ extension Project {
         back.append(path)
         openFile(p, track: false)
       }
-    case "enter" where focused === files.table || focused === log.table: showDiff()
+    case "enter" where gitViewsLoaded && (focused === files.table || focused === log.table): showDiff()
     case "$esc": if showGit { toggleGit() } else if showTree { toggleTree() }
     case "esc":
       if scroll.isFindBarVisible {
@@ -171,7 +171,7 @@ extension Project {
     return true
   }
 }
-class Application: NSObject, NSApplicationDelegate {
+final class Application: NSObject, NSApplicationDelegate {
   let updates = Updates()
   lazy var layouts = WindowLayouts()
   var projects = [Project](), recent = UserDefaults.standard.stringArray(forKey: "recent") ?? [],
@@ -431,20 +431,20 @@ class Application: NSObject, NSApplicationDelegate {
       } else if focus === p.tree.table {
         p.tree.updateZoom(by)
         p.layout()
-      } else if focus === p.log.table {
+      } else if p.gitViewsLoaded && focus === p.log.table {
         p.log.updateZoom(by)
-      } else if p.showGit
+      } else if p.showGit && p.gitViewsLoaded
         && (focus === p.filter.currentEditor() && focus != nil
           || (focus as? NSView)?.isDescendant(of: p.bar) == true)
       {
         p.toolbarZoom.adjust(by)
         p.applyToolbarZoom()
         p.layout()
-      } else if focus === p.detail {
+      } else if p.gitViewsLoaded && focus === p.detail {
         p.messageZoom.adjust(by)
-        p.detail.font = .monospacedSystemFont(ofSize: p.messageZoom.size, weight: .semibold)
+        p.detail.font = monoSysFont(p.messageZoom.size, .semibold)
         p.detail.scrollRangeToVisible(p.detail.selectedRange())
-      } else if focus === p.files.table {
+      } else if p.gitViewsLoaded && focus === p.files.table {
         p.files.updateZoom(by)
       } else {
         p.code.updateZoom(by)

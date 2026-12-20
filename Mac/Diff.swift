@@ -1,50 +1,89 @@
 import Cocoa
 
-class Graph: NSView {
+final class Graph: NSView {
+  private static let colors = [accent, C(0xc895ec), green, C(0xe9ae68), red]
   var row = Row()
   override func draw(_ r: R) {
-    let colors = [accent, C(0xc895ec), green, C(0xe9ae68), red]
     let x: (Int) -> CGFloat = { 9 + CGFloat($0) * 12 }
     for e in row.rows(7) {
       let path = NSBezierPath()
       path.move(to: NSPoint(x: x(e.num(0)), y: bounds.height))
       path.line(to: NSPoint(x: x(e.num(0)), y: bounds.midY))
       path.line(to: NSPoint(x: x(e.num(1)), y: 0))
-      colors[e.num(0) % 5].setStroke()
+      Self.colors[e.num(0) % 5].setStroke()
       path.lineWidth = 1.3
       path.stroke()
     }
     let lane = row.num(6)
-    colors[lane % 5].setFill()
+    Self.colors[lane % 5].setFill()
     NSBezierPath(ovalIn: R(x: x(lane) - 4, y: bounds.midY - 4, width: 8, height: 8)).fill()
   }
 }
-func commitView(_ r: Row, zoom: PaneZoom) -> NSView {
-  let listFontSize = zoom.labelSize
-  let listHeight = zoom.rowHeight
-  let v = Surface()
+
+private final class CommitCell: NSTableCellView {
+  static let reuseID = NSUserInterfaceItemIdentifier("CommitCell")
   let g = Graph()
-  let title = label(r.str(2), ink)
-  let ref = label(r.str(5), green)
-  let who = label(r.str(3))
-  let date = label(r.str(4))
-  for field in [title, ref, who, date] { field.font = .systemFont(ofSize: listFontSize) }
-  g.row = r
-  v.add(g, title, ref, who, date)
-  v.resize = { [weak v] in
-    let w = v?.bounds.width ?? 400
-    let gx = min(100, CGFloat(max(r.num(6), r.rows(7).count) + 1) * 12 + 12)
-    g.place(0, 0, gx, listHeight)
-    let rw: CGFloat = r.str(5).isEmpty ? 0 : min(140, w * 0.2)
+  let title = label("", ink)
+  let ref = label("", green)
+  let who = label("")
+  let date = label("")
+  private var listFontSize: CGFloat = 12
+  private var listHeight: CGFloat = 24
+  private var graphWidth: CGFloat = 24
+  private var hasRef = false
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    identifier = Self.reuseID
+    add(g, title, ref, who, date)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func configure(_ r: Row, zoom: PaneZoom) {
+    listFontSize = zoom.labelSize
+    listHeight = zoom.rowHeight
+    let font = uiFont(listFontSize)
+    title.stringValue = r.str(2)
+    ref.stringValue = r.str(5)
+    who.stringValue = r.str(3)
+    date.stringValue = r.str(4)
+    for field in [title, ref, who, date] { field.font = font }
+    g.row = r
+    g.needsDisplay = true
+    graphWidth = min(100, CGFloat(max(r.num(6), r.rows(7).count) + 1) * 12 + 12)
+    hasRef = !ref.stringValue.isEmpty
+    needsLayout = true
+  }
+
+  override func layout() {
+    super.layout()
+    let w = bounds.width > 0 ? bounds.width : 400
+    g.place(0, 0, graphWidth, listHeight)
+    let rw: CGFloat = hasRef ? min(140, w * 0.2) : 0
     let info: CGFloat = w > 530 * listFontSize / 12 ? 220 * listFontSize / 12 : 0
-    title.place(gx, 3, w - gx - info - rw - 8, listHeight - 6)
+    title.place(graphWidth, 3, w - graphWidth - info - rw - 8, listHeight - 6)
     ref.place(w - info - rw, 3, rw, listHeight - 6)
     who.place(w - info, 3, info * 0.55, listHeight - 6)
     date.place(w - info * 0.41, 3, info * 0.41, listHeight - 6)
   }
-  return v
 }
-class MapStrip: NSView {
+
+func commitCell(in table: NSTableView, row: Row, zoom: PaneZoom) -> NSView {
+  let cell =
+    (table.makeView(withIdentifier: CommitCell.reuseID, owner: nil) as? CommitCell)
+    ?? CommitCell(frame: .zero)
+  cell.configure(row, zoom: zoom)
+  return cell
+}
+
+func commitView(_ r: Row, zoom: PaneZoom) -> NSView {
+  let cell = CommitCell(frame: .zero)
+  cell.configure(r, zoom: zoom)
+  return cell
+}
+
+final class MapStrip: NSView {
+  private static let colors = [base, green, red, accent]
   var kinds = [UInt8]()
   weak var connectors: Connectors?
   var jump: ((Int) -> Void)?
@@ -56,9 +95,8 @@ class MapStrip: NSView {
   override func draw(_ r: R) {
     guard let connectors, !kinds.isEmpty else { return }
     let step = bounds.height / CGFloat(kinds.count)
-    let colors = [base, green, red, accent]
     for run in connectors.runs {
-      colors[run.kind].setFill()
+      Self.colors[run.kind].setFill()
       if step <= 3 {
         // Adjacent marks overlap. Draw their union once for the whole run.
         R(x: 1, y: bounds.height - CGFloat(run.end) * step, width: 5,
@@ -71,7 +109,7 @@ class MapStrip: NSView {
     }
   }
 }
-class Difference: NSObject, NSWindowDelegate {
+final class Difference: NSObject, NSWindowDelegate {
   let win = makeWindow("Diff", 1210, 810), view = Surface(), lhs = Code.make(false, role: .diff),
     rhs = Code.make(false, role: .diff), status = label(), a = label(), b = label(),
     position = label("", ink), strip = MapStrip(),
@@ -96,19 +134,18 @@ class Difference: NSObject, NSWindowDelegate {
     app.layouts.restore(win, id: layoutID, fallback: frame)
     win.contentView = view
     win.delegate = self
-    view.bg(chrome)
+    view.fillColor = chrome
     let prev = Button("↑  ⇧F7") { [weak self] in self?.step(-1) }
     let next = Button("↓  F7") { [weak self] in self?.step(1) }
     for c in [ignore, fold] {
       c.target = self
       c.action = #selector(options)
-      c.font = .systemFont(ofSize: 12)
+      c.font = uiFont(12)
     }
     lhs.1.isLeft = true
     strip.connectors = connectors
     connectors.left = lhs.1
     connectors.right = rhs.1
-    connectors.bg(diffBase)
     position.alignment = .right
     position.font = mono(12)
     for v in [lhs.1, rhs.1] {
@@ -215,7 +252,7 @@ class Difference: NSObject, NSWindowDelegate {
       pane.mapping = DiffLines()
       pane.numbers = DiffNumbers()
       pane.bands = []
-      pane.load("")
+      pane.load("", colorizeNow: false)
     }
     onClose?()
   }
@@ -247,11 +284,12 @@ class Difference: NSObject, NSWindowDelegate {
       s.strip.kinds = runs.flatMap { repeatElement(UInt8($0.num(0)), count: $0.num(1)) }
       s.strip.needsDisplay = true
       s.syncing = true
-      s.connectors.configure(s.strip.kinds)
+      s.connectors.configure(runs: runs)
       for (side, v) in [s.lhs.1, s.rhs.1].enumerated() {
         v.file = s.file
         v.loadComparison(
-          r.row.indices.contains(side + 2) ? r.row[side + 2] as? Row ?? [] : [], runs, s.strip.kinds
+          r.row.indices.contains(side + 2) ? r.row[side + 2] as? Row ?? [] : [], runs,
+          s.strip.kinds, colorizeNow: false
         )
         if preserve {
           let old = selections[side]
@@ -270,8 +308,13 @@ class Difference: NSObject, NSWindowDelegate {
       s.current = s.changes.isEmpty ? -1 : (preserve ? min(s.current, s.changes.count - 1) : 0)
       if preserve {
         s.rhs.0.contentView.scroll(to: pos)
+        s.lhs.1.colorize()
+        s.rhs.1.colorize()
       } else if let first = s.fromEnd ? s.changes.last : s.changes.first {
         s.go(first)
+      } else {
+        s.lhs.1.colorize()
+        s.rhs.1.colorize()
       }
       s.fromEnd = false
       s.describe()

@@ -8,8 +8,9 @@ cp Info.plist "$app/Contents/"
 if [ -e .git ] && revision=$(git rev-parse --verify HEAD); then
   plutil -insert PECommit -string "$revision" "$app/Contents/Info.plist"
 fi
-swiftc -swift-version 5 ${FLAGS:--O} Mac/*.swift -L target/release -leditor -framework AppKit -o "$app/Contents/MacOS/PE"
-swift Icon.swift
-iconutil -c icns build/Icon.iconset -o "$app/Contents/Resources/Icon.icns"
+swiftc -swift-version 5 ${FLAGS:--Osize} -whole-module-optimization -Xlinker -dead_strip Mac/*.swift -L target/release -leditor -framework AppKit -o "$app/Contents/MacOS/PE"
+strip "$app/Contents/MacOS/PE"
+swift Icon.swift "$app/Contents/Resources/Icon.icns"
 xattr -cr "$app"
 codesign --force --sign - "$app"
+codesign --verify --strict "$app"

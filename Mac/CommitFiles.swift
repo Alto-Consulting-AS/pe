@@ -1,5 +1,70 @@
 import Cocoa
 
+private final class CommitFileCell: NSTableCellView {
+  static let reuseID = NSUserInterfaceItemIdentifier("CommitFileCell")
+  let arrow = NSImageView()
+  let icon = NSImageView()
+  let name = label("", ink)
+  private var depth = 0
+  private var fontSize: CGFloat = 13
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    identifier = Self.reuseID
+    arrow.contentTintColor = ink
+    icon.contentTintColor = ink
+    add(arrow, icon, name)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func configure(_ row: Row, collapsed: Set<String>, zoom: PaneZoom) {
+    let n = row[2] as! ChangeNode
+    depth = row.num(3)
+    fontSize = zoom.size
+    let font = uiFont(fontSize)
+    name.font = font
+    if n.folder {
+      let title = NSMutableAttributedString(
+        string: n.name, attributes: [.foregroundColor: ink, .font: font])
+      let suffix =
+        (n.name.isEmpty ? "" : "  ") + String(n.total) + (n.total == 1 ? " file" : " files")
+      title.append(
+        NSAttributedString(
+          string: suffix,
+          attributes: [.foregroundColor: muted, .font: uiFont(fontSize - 1)]))
+      name.attributedStringValue = title
+      arrow.image = symbolImage(
+        collapsed.contains(n.path) ? "chevron.right" : "chevron.down",
+        pointSize: fontSize * 0.72, weight: .medium)
+      arrow.isHidden = false
+      icon.image = symbolImage("folder", pointSize: fontSize, weight: .regular)
+    } else {
+      name.textColor = n.status == "D" ? red : n.status == "A" ? green : accent
+      name.stringValue = n.name
+      arrow.image = nil
+      arrow.isHidden = true
+      let ext = n.name.ns.pathExtension.lowercased()
+      let symbol = ExplorerIcon.style(n.name, folder: false, expanded: false).symbol
+      let plain = ["rs", "py", "txt", "log"].contains(ext) || symbol == "doc"
+      icon.image = symbolImage(plain ? "text.alignleft" : symbol, pointSize: fontSize, weight: .regular)
+    }
+    toolTip = n.folder ? n.path : n.status + "  " + n.path
+    needsLayout = true
+  }
+
+  override func layout() {
+    super.layout()
+    let w = bounds.width
+    let h = bounds.height
+    let start = 4 + min(w * 0.4, CGFloat(depth) * fontSize * 1.55)
+    let x = start + fontSize * 3.35
+    arrow.place(start, 0, fontSize, h)
+    icon.place(start + fontSize * 1.35, 0, fontSize * 1.55, h)
+    let height = ceil(name.intrinsicContentSize.height)
+    name.place(x, floor((h - height) / 2), w - x - 8, height)
+  }
+}
+
 // The visible outline includes directories. Diff navigation always uses the
 // complete file order, including files inside collapsed directories.
 final class CommitFiles: List {
@@ -13,6 +78,14 @@ final class CommitFiles: List {
     table.target = self
     table.action = #selector(clicked)
     render = { [weak self] _, row in self?.cell(row) ?? NSView() }
+    reuse = { [weak self] table, _, row in
+      guard let s = self else { return NSView() }
+      let v =
+        (table.makeView(withIdentifier: CommitFileCell.reuseID, owner: nil) as? CommitFileCell)
+        ?? CommitFileCell(frame: .zero)
+      v.configure(row, collapsed: s.collapsed, zoom: s.zoom)
+      return v
+    }
   }
   required init?(coder: NSCoder) { fatalError() }
 
@@ -54,54 +127,9 @@ final class CommitFiles: List {
   }
 
   private func cell(_ row: Row) -> NSView {
-    let n = row[2] as! ChangeNode
-    let view = Surface()
-    let arrow = NSImageView()
-    let icon = NSImageView()
-    let size = zoom.size
-    let name = label(
-      n.name, n.folder ? ink : n.status == "D" ? red : n.status == "A" ? green : accent)
-    name.font = .systemFont(ofSize: size)
-    if n.folder {
-      let title = NSMutableAttributedString(
-        string: n.name, attributes: [.foregroundColor: ink, .font: name.font!])
-      let suffix =
-        (n.name.isEmpty ? "" : "  ") + String(n.total) + (n.total == 1 ? " file" : " files")
-      title.append(
-        NSAttributedString(
-          string: suffix,
-          attributes: [.foregroundColor: muted, .font: NSFont.systemFont(ofSize: size - 1)]))
-      name.attributedStringValue = title
-    }
-    if n.folder {
-      arrow.image = NSImage(
-        systemSymbolName: collapsed.contains(n.path) ? "chevron.right" : "chevron.down",
-        accessibilityDescription: nil)
-      arrow.symbolConfiguration = .init(pointSize: size * 0.72, weight: .medium)
-      arrow.contentTintColor = ink
-    }
-    let ext = n.name.ns.pathExtension.lowercased()
-    let symbol = ExplorerIcon.style(n.name, folder: false, expanded: false).symbol
-    let plain = ["rs", "py", "txt", "log"].contains(ext) || symbol == "doc"
-    icon.image = NSImage(
-      systemSymbolName: n.folder ? "folder" : plain ? "text.alignleft" : symbol,
-      accessibilityDescription: nil)
-    icon.symbolConfiguration = .init(pointSize: size, weight: .regular)
-    icon.contentTintColor = ink
-    view.add(arrow, icon, name)
-    view.toolTip = n.folder ? n.path : n.status + "  " + n.path
-    view.resize = { [weak view] in
-      guard let v = view else { return }
-      let w = v.bounds.width
-      let h = v.bounds.height
-      let start = 4 + min(w * 0.4, CGFloat(row.num(3)) * size * 1.55)
-      let x = start + size * 3.35
-      arrow.place(start, 0, size, h)
-      icon.place(start + size * 1.35, 0, size * 1.55, h)
-      let height = ceil(name.intrinsicContentSize.height)
-      name.place(x, floor((h - height) / 2), w - x - 8, height)
-    }
-    return view
+    let v = CommitFileCell(frame: .zero)
+    v.configure(row, collapsed: collapsed, zoom: zoom)
+    return v
   }
 
   @objc private func clicked() {

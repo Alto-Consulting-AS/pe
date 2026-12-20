@@ -2,19 +2,50 @@ import Cocoa
 
 // Incremental blame reports one range per group, with metadata only on the
 // first occurrence of a commit. Keep that representation for large files.
-struct BlameRun {
-  let lines: Range<Int>
+final class BlameCommit {
+  static let localShade = C(0x263a36)
+  static let evenShade = C(0x3b3536)
+  static let oddShade = C(0x32383c)
   let hash: String
   let date: String
+  let shortDate: String
   let author: String
+  let shortAuthor: String
   let email: String
   let summary: String
+  let shade: C
+
+  init(hash: String, date: String, author: String, email: String, summary: String) {
+    self.hash = hash
+    self.date = date
+    self.shortDate = String(date.prefix(10))
+    self.author = author
+    self.shortAuthor = author.split(separator: " ").last.map(String.init) ?? author
+    self.email = email
+    self.summary = summary
+    self.shade =
+      hash.isEmpty
+      ? Self.localShade
+      : (hash.first?.hexDigitValue ?? 0) % 2 == 0 ? Self.evenShade : Self.oddShade
+  }
+}
+
+struct BlameRun {
+  let lines: Range<Int>
+  let commit: BlameCommit
+  var hash: String { commit.hash }
+  var date: String { commit.date }
+  var author: String { commit.author }
+  var shortAuthor: String { commit.shortAuthor }
+  var email: String { commit.email }
+  var summary: String { commit.summary }
 
   static func parse(_ output: String) -> [BlameRun] {
-    var commits = [String: (String, String, String, String)]()
+    var commits = [String: BlameCommit]()
     let formatter = displayDateFormatter(withTime: true)
     var runs = [BlameRun]()
     var hash = ""
+    var existing: BlameCommit?
     var author = ""
     var date = ""
     var email = ""
@@ -28,7 +59,13 @@ struct BlameRun {
         else { continue }
         hash = String(fields[0])
         range = (start - 1)..<(start - 1 + size)
-        (author, date, email, summary) = commits[hash] ?? ("", "", "", "")
+        existing = commits[hash]
+        if existing == nil {
+          author = ""
+          date = ""
+          email = ""
+          summary = ""
+        }
       } else if line.hasPrefix("author ") {
         author = String(line.dropFirst(7))
       } else if line.hasPrefix("author-mail ") {
@@ -38,14 +75,22 @@ struct BlameRun {
       } else if line.hasPrefix("author-time "), let t = Double(line.dropFirst(12)) {
         date = formatter.string(from: Date(timeIntervalSince1970: t))
       } else if line.hasPrefix("filename ") {
-        commits[hash] = (author, date, email, summary)
-        let local = hash.allSatisfy { $0 == "0" }
-        runs.append(
-          BlameRun(
-            lines: range, hash: local ? "" : hash,
-            date: local ? "" : date, author: local ? "Local changes" : author, email: email,
-            summary: summary))
+        let commit: BlameCommit
+        if let found = existing {
+          commit = found
+        } else {
+          let local = hash.allSatisfy { $0 == "0" }
+          commit = BlameCommit(
+            hash: local ? "" : hash,
+            date: local ? "" : date,
+            author: local ? "Local changes" : author,
+            email: email,
+            summary: summary)
+          commits[hash] = commit
+        }
+        runs.append(BlameRun(lines: range, commit: commit))
         hash = ""
+        existing = nil
       }
     }
     return runs.sorted { $0.lines.lowerBound < $1.lines.lowerBound }
@@ -294,6 +339,26 @@ final class Blame: NSResponder {
   }
 }
 
+private enum BlameDrawCache {
+  static let style: NSMutableParagraphStyle = {
+    let s = NSMutableParagraphStyle()
+    s.lineBreakMode = .byTruncatingTail
+    return s
+  }()
+  private static var cachedSize: CGFloat = -1
+  private static var mutedAttrs: [NSAttributedString.Key: Any] = [:]
+  private static var greenAttrs: [NSAttributedString.Key: Any] = [:]
+  static func attrs(size: CGFloat, green isGreen: Bool) -> [NSAttributedString.Key: Any] {
+    if cachedSize != size {
+      cachedSize = size
+      let font = uiFont(size)
+      mutedAttrs = [.font: font, .foregroundColor: muted, .paragraphStyle: style]
+      greenAttrs = [.font: font, .foregroundColor: green, .paragraphStyle: style]
+    }
+    return isGreen ? greenAttrs : mutedAttrs
+  }
+}
+
 extension Code {
   var blameWidth: CGFloat { blame == nil ? 0 : ceil(min(16, max(9, textSize - 2)) * 14) }
   func showBlame(_ enabled: Bool) {
@@ -322,34 +387,32 @@ extension Code {
   func drawBlame(_ blame: Blame, line: Int, first: Int, x: CGFloat, y: CGFloat, height: CGFloat) {
     let width = blameWidth
     let run = blame.run(at: line)
-    let local = run?.hash.isEmpty == true
-    let shade =
-      local
-      ? C(0x263a36) : (run?.hash.first?.hexDigitValue ?? 0) % 2 == 0 ? C(0x3b3536) : C(0x32383c)
+    let shade = run?.commit.shade ?? BlameCommit.evenShade
     shade.setFill()
     R(x: x, y: y, width: width, height: height).fill()
     edge.setFill()
     R(x: x + width - 1, y: y, width: 1, height: height).fill()
     let size = min(16, max(9, textSize - 2))
-    let style = NSMutableParagraphStyle()
-    style.lineBreakMode = .byTruncatingTail
-    func draw(_ text: String, _ start: CGFloat, _ end: CGFloat, _ color: NSColor) {
-      text.draw(
-        in: R(x: x + start, y: y + 2, width: end - start, height: height),
-        withAttributes: [
-          .font: NSFont.systemFont(ofSize: size), .foregroundColor: color, .paragraphStyle: style,
-        ])
-    }
     if let run {
-      if local {
-        draw(run.author, 8, width - 5, green)
+      let commit = run.commit
+      if commit.hash.isEmpty {
+        commit.author.draw(
+          in: R(x: x + 8, y: y + 2, width: width - 13, height: height),
+          withAttributes: BlameDrawCache.attrs(size: size, green: true))
       } else {
-        let name = run.author.split(separator: " ").last.map(String.init) ?? run.author
-        draw(String(run.date.prefix(10)), 7, size * 6.5, muted)
-        draw(name, size * 6.5, width - 5, muted)
+        let attrs = BlameDrawCache.attrs(size: size, green: false)
+        let split = size * 6.5
+        commit.shortDate.draw(
+          in: R(x: x + 7, y: y + 2, width: split - 7, height: height),
+          withAttributes: attrs)
+        commit.shortAuthor.draw(
+          in: R(x: x + split, y: y + 2, width: width - 5 - split, height: height),
+          withAttributes: attrs)
       }
     } else if line == first {
-      draw(blame.status, 8, width - 5, muted)
+      blame.status.draw(
+        in: R(x: x + 8, y: y + 2, width: width - 13, height: height),
+        withAttributes: BlameDrawCache.attrs(size: size, green: false))
     }
   }
 }

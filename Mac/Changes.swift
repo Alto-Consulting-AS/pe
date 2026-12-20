@@ -52,6 +52,90 @@ final class ChangeCheck: NSButton {
   @objc func clickCheck() { toggle?() }
 }
 
+private final class ChangeCell: NSTableCellView {
+  static let reuseID = NSUserInterfaceItemIdentifier("ChangeCell")
+  let arrow = NSImageView()
+  let check = ChangeCheck()
+  let icon = NSImageView()
+  let name = label("", ink)
+  let count = label("", muted)
+  private var depth = 0
+  private var isRoot = false
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    identifier = Self.reuseID
+    check.setButtonType(.switch)
+    check.title = ""
+    check.controlSize = .small
+    check.allowsMixedState = true
+    check.target = check
+    check.action = #selector(ChangeCheck.clickCheck)
+    count.alignment = .right
+    add(arrow, check, icon, name, count)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func configure(
+    _ row: Row, collapsed: Set<String>, committing: Bool, zoom: PaneZoom,
+    onToggle: @escaping (ChangeNode) -> Void
+  ) {
+    let n = row[0] as! ChangeNode
+    depth = row.num(1)
+    isRoot = depth == 0
+    let size = zoom.size
+    check.state = n.checked == 0 ? .off : n.checked == n.total ? .on : .mixed
+    check.isEnabled = n.total > 0 && !committing
+    check.setAccessibilityLabel("Include " + row.str(2))
+    check.toggle = { onToggle(n) }
+    if n.folder && n.total > 0 {
+      arrow.image = symbolImage(
+        collapsed.contains(n.key) ? "chevron.right" : "chevron.down", pointSize: 9,
+        weight: .semibold)
+      arrow.contentTintColor = muted
+      arrow.isHidden = false
+    } else {
+      arrow.image = nil
+      arrow.isHidden = true
+    }
+    let style = ExplorerIcon.style(n.name, folder: n.folder, expanded: !collapsed.contains(n.key))
+    if !isRoot {
+      icon.image = symbolImage(style.symbol, pointSize: min(16, size), weight: .regular)
+      icon.isHidden = false
+    } else {
+      icon.image = nil
+      icon.isHidden = true
+    }
+    icon.contentTintColor = n.folder ? muted : style.color
+    let c: C =
+      n.folder
+      ? ink
+      : n.status.contains("D") || n.status.contains("U")
+        ? red : ["A", "??"].contains(n.status) ? green : accent
+    name.stringValue = row.str(2)
+    name.textColor = c
+    name.font = uiFont(size, isRoot ? .semibold : .regular)
+    count.stringValue = n.folder ? String(n.total) : n.status == "??" ? "?" : n.status
+    count.textColor = n.folder ? muted : c
+    count.font = uiFont(min(13, zoom.labelSize), .medium)
+    toolTip = n.path.isEmpty ? n.name : n.path
+    needsLayout = true
+  }
+
+  override func layout() {
+    super.layout()
+    let h = bounds.height
+    let w = bounds.width
+    let x = min(CGFloat(depth) * 13, w * 0.27) + 3
+    arrow.place(x, 0, 12, h)
+    check.place(x + 16, (h - 18) / 2, 18, 18)
+    icon.place(x + 36, 0, 19, h)
+    let start = x + (isRoot ? 38 : 60)
+    name.place(start, 2, w - start - 41, h - 4)
+    count.place(w - 39, (h - 17) / 2, 30, 17)
+  }
+}
+
 final class Changes: Surface, NSTextViewDelegate {
   weak var project: Project?
   let list = List(.localChanges), message = NSTextView(), box = NSScrollView()
@@ -72,12 +156,12 @@ final class Changes: Surface, NSTextViewDelegate {
   var node: ChangeNode? { list.item.first as? ChangeNode }
   override init(frame: NSRect) {
     super.init(frame: frame)
-    bg(chrome)
+    fillColor = chrome
     for (b, symbol, tip) in [
       (refresh, "arrow.clockwise", "Refresh changes"),
       (fold, "arrow.up.and.down.text.horizontal", "Collapse or expand groups"),
     ] {
-      b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+      b.image = symbolImage(symbol, pointSize: 13)
       b.toolTip = tip
     }
     box.documentView = message
@@ -99,6 +183,16 @@ final class Changes: Surface, NSTextViewDelegate {
     commit.toolTip = "Commit checked files, including all edits in each file"
     add(refresh, fold, hint, list, title, box, commit, feedback)
     list.render = { [weak self] _, row in self?.cell(row) ?? NSView() }
+    list.reuse = { [weak self] table, _, row in
+      guard let s = self else { return NSView() }
+      let v =
+        (table.makeView(withIdentifier: ChangeCell.reuseID, owner: nil) as? ChangeCell)
+        ?? ChangeCell(frame: .zero)
+      v.configure(
+        row, collapsed: s.collapsed, committing: s.committing, zoom: s.list.zoom
+      ) { [weak s] node in s?.toggle(node) }
+      return v
+    }
     list.table.target = self
     list.table.action = #selector(click)
     list.table.doubleAction = #selector(doubleClick)
@@ -179,59 +273,10 @@ final class Changes: Surface, NSTextViewDelegate {
     updateButton()
   }
   func cell(_ row: Row) -> NSView {
-    let n = row[0] as! ChangeNode
-    let root = row.num(1) == 0
-    let size = list.zoom.size
-    let v = Surface()
-    let check = ChangeCheck()
-    check.setButtonType(.switch)
-    check.title = ""
-    check.controlSize = .small
-    check.allowsMixedState = true
-    check.state = n.checked == 0 ? .off : n.checked == n.total ? .on : .mixed
-    check.target = check
-    check.action = #selector(ChangeCheck.clickCheck)
-    check.isEnabled = n.total > 0 && !committing
-    check.setAccessibilityLabel("Include " + row.str(2))
-    check.toggle = { [weak self] in self?.toggle(n) }
-    let arrow = NSImageView()
-    let icon = NSImageView()
-    if n.folder && n.total > 0 {
-      arrow.image = NSImage(
-        systemSymbolName: collapsed.contains(n.key) ? "chevron.right" : "chevron.down",
-        accessibilityDescription: nil)
-      arrow.symbolConfiguration = .init(pointSize: 9, weight: .semibold)
-      arrow.contentTintColor = muted
-    }
-    let style = ExplorerIcon.style(n.name, folder: n.folder, expanded: !collapsed.contains(n.key))
-    if !root { icon.image = NSImage(systemSymbolName: style.symbol, accessibilityDescription: nil) }
-    icon.contentTintColor = n.folder ? muted : style.color
-    icon.symbolConfiguration = .init(pointSize: min(16, size), weight: .regular)
-    let c: C =
-      n.folder
-      ? ink
-      : n.status.contains("D") || n.status.contains("U")
-        ? red : ["A", "??"].contains(n.status) ? green : accent
-    let name = label(row.str(2), c)
-    name.font = .systemFont(ofSize: size, weight: root ? .semibold : .regular)
-    let count = label(
-      n.folder ? String(n.total) : n.status == "??" ? "?" : n.status, n.folder ? muted : c)
-    count.alignment = .right
-    count.font = .systemFont(ofSize: min(13, list.zoom.labelSize), weight: .medium)
-    v.add(arrow, check, icon, name, count)
-    v.toolTip = n.path.isEmpty ? n.name : n.path
-    v.resize = { [weak v] in
-      guard let v else { return }
-      let h = v.bounds.height
-      let w = v.bounds.width
-      let x = min(CGFloat(row.num(1)) * 13, w * 0.27) + 3
-      arrow.place(x, 0, 12, h)
-      check.place(x + 16, (h - 18) / 2, 18, 18)
-      icon.place(x + 36, 0, 19, h)
-      let start = x + (root ? 38 : 60)
-      name.place(start, 2, w - start - 41, h - 4)
-      count.place(w - 39, (h - 17) / 2, 30, 17)
-    }
+    let v = ChangeCell(frame: .zero)
+    v.configure(
+      row, collapsed: collapsed, committing: committing, zoom: list.zoom
+    ) { [weak self] node in self?.toggle(node) }
     return v
   }
   func toggle(_ n: ChangeNode) {

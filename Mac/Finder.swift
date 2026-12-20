@@ -1,6 +1,6 @@
 import Cocoa
 
-class Finder: NSObject, NSWindowDelegate, NSTextFieldDelegate {
+final class Finder: NSObject, NSWindowDelegate, NSTextFieldDelegate {
   let win: NSWindow, view = Surface(), query = NSSearchField(), directory = NSTextField(),
     mask = NSTextField(), replacement = NSTextField(), status = label(),
     source = label(), results: List,
@@ -27,12 +27,12 @@ class Finder: NSObject, NSWindowDelegate, NSTextFieldDelegate {
       win.contentView = view
     }
     query.isHidden = embedded
-    view.bg(chrome)
+    view.fillColor = chrome
     directory.stringValue = parent.root
     mask.placeholderString = "*.rs, *.py"
     query.placeholderString = m == "Go to Class" ? "Search classes and types by name" : m
     query.focusRingType = .none
-    query.font = .systemFont(ofSize: 14)
+    query.font = uiFont(14)
     source.isHidden = m != "Go to Class"
     source.lineBreakMode = .byTruncatingHead
     preview.0.scrollerStyle = .overlay
@@ -74,15 +74,32 @@ class Finder: NSObject, NSWindowDelegate, NSTextFieldDelegate {
       s.status.place(12, 3, w - 24, 19)
     }
     results.render = { [weak self] _, row in
-      if let s = self, s.mode == "Go to Class" { return classResult(row, s.results.zoom) }
-      if let s = self, s.mode == "Go to File" { return fileResult(row, s.results.zoom) }
-      let text =
-        self?.names == true
-        ? row.str(2)
-        : "\(row.str(0).name):\(row.num(1))     \(row.str(2).trimmingCharacters(in:.whitespaces))"
-      let l = label("    " + text, ink)
-      l.toolTip = row.str(0)
-      return l
+      guard let s = self else { return NSView() }
+      if s.mode == "Go to Class" { return classResult(row, s.results.zoom) }
+      if s.mode == "Go to File" { return fileResult(row, s.results.zoom) }
+      return plainResult(row, names: s.names, zoom: s.results.zoom)
+    }
+    results.reuse = { [weak self] table, _, row in
+      guard let s = self else { return NSView() }
+      if s.mode == "Go to Class" {
+        let cell =
+          (table.makeView(withIdentifier: ClassResultCell.reuseID, owner: nil) as? ClassResultCell)
+          ?? ClassResultCell(frame: .zero)
+        cell.configure(row, s.results.zoom)
+        return cell
+      }
+      if s.mode == "Go to File" {
+        let cell =
+          (table.makeView(withIdentifier: FileResultCell.reuseID, owner: nil) as? FileResultCell)
+          ?? FileResultCell(frame: .zero)
+        cell.configure(row, s.results.zoom)
+        return cell
+      }
+      let cell =
+        (table.makeView(withIdentifier: PlainResultCell.reuseID, owner: nil) as? PlainResultCell)
+        ?? PlainResultCell(frame: .zero)
+      cell.configure(row, names: s.names, zoom: s.results.zoom)
+      return cell
     }
     results.select = { [weak self] _ in self?.showPreview() }
     results.open = { [weak self] _ in self?.open() }
@@ -127,7 +144,7 @@ class Finder: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     call("ticket", ["ticket": ticket, "gen": gen])
     let q = query.stringValue
     if !results.items.isEmpty { results.items = [] }
-    if preview.1.body.length > 0 { preview.1.load("") }
+    if preview.1.body.length > 0 { preview.1.load("", colorizeNow: false) }
     source.stringValue = ""
     status.stringValue = ""
     var extras = Rows()
@@ -177,14 +194,14 @@ class Finder: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
     let n = r.num(1) - 1
     guard n >= 0 else {
-      preview.1.load("")
+      preview.1.load("", colorizeNow: false)
       return
     }
     let p = r.str(0)
     let slice = call("preview", ["p": p, "line": n]).row
     preview.1.offset = slice.num(0)
     preview.1.file = p
-    preview.1.load(slice.str(1))
+    preview.1.load(slice.str(1), colorizeNow: slice.isEmpty)
     if !slice.isEmpty { preview.1.jump(n - preview.1.offset, r.num(4), r.num(5)) }
   }
   func open() {
@@ -251,65 +268,145 @@ class Finder: NSObject, NSWindowDelegate, NSTextFieldDelegate {
   }
 }
 
-private func fileResult(_ row: Row, _ zoom: PaneZoom) -> NSView {
-  let cell = Surface()
-  let path = row.str(2) as NSString
-  let name = label(path.lastPathComponent, ink)
-  name.font = .systemFont(ofSize: zoom.size, weight: .medium)
-  let directory = label(path.deletingLastPathComponent)
-  directory.font = .systemFont(ofSize: zoom.labelSize)
-  directory.lineBreakMode = .byTruncatingHead
-  let style = ExplorerIcon.style(name.stringValue, folder: false, expanded: false)
+private final class PlainResultCell: NSTableCellView {
+  static let reuseID = NSUserInterfaceItemIdentifier("PlainResultCell")
+  let field = label("", ink)
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    identifier = Self.reuseID
+    field.autoresizingMask = [.width, .height]
+    addSubview(field)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+  func configure(_ row: Row, names: Bool, zoom: PaneZoom) {
+    let text =
+      names
+      ? row.str(2)
+      : "\(row.str(0).name):\(row.num(1))     \(row.str(2).trimmingCharacters(in: .whitespaces))"
+    field.stringValue = "    " + text
+    field.font = uiFont(zoom.labelSize)
+    field.frame = bounds
+    toolTip = row.str(0)
+  }
+  override func layout() {
+    super.layout()
+    field.frame = bounds
+  }
+}
+
+private func plainResult(_ row: Row, names: Bool, zoom: PaneZoom) -> NSView {
+  let text =
+    names
+    ? row.str(2)
+    : "\(row.str(0).name):\(row.num(1))     \(row.str(2).trimmingCharacters(in: .whitespaces))"
+  let l = label("    " + text, ink)
+  l.font = uiFont(zoom.labelSize)
+  l.toolTip = row.str(0)
+  return l
+}
+
+private final class FileResultCell: NSTableCellView {
+  static let reuseID = NSUserInterfaceItemIdentifier("FileResultCell")
   let icon = NSImageView()
-  icon.image = NSImage(systemSymbolName: style.symbol, accessibilityDescription: nil)
-  icon.symbolConfiguration = .init(pointSize: zoom.labelSize, weight: .regular)
-  icon.contentTintColor = style.color
-  cell.toolTip = row.str(0)
-  cell.add(icon, name, directory)
-  cell.resize = { [weak cell] in
-    guard let bounds = cell?.bounds else { return }
-    let start = zoom.size + 25
+  let name = label("", ink)
+  let directory = label("")
+  private var zoomSize: CGFloat = 13
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    identifier = Self.reuseID
+    directory.lineBreakMode = .byTruncatingHead
+    add(icon, name, directory)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func configure(_ row: Row, _ zoom: PaneZoom) {
+    zoomSize = zoom.size
+    let path = row.str(2) as NSString
+    let baseName = path.lastPathComponent
+    name.stringValue = baseName
+    name.font = uiFont(zoom.size, .medium)
+    directory.stringValue = path.deletingLastPathComponent
+    directory.font = uiFont(zoom.labelSize)
+    let style = ExplorerIcon.style(baseName, folder: false, expanded: false)
+    icon.image = symbolImage(style.symbol, pointSize: zoom.labelSize, weight: .regular)
+    icon.contentTintColor = style.color
+    toolTip = row.str(0)
+    needsLayout = true
+  }
+
+  override func layout() {
+    super.layout()
+    let start = zoomSize + 25
     let space = max(0, bounds.width - start - 14)
     let width =
       directory.stringValue.isEmpty
       ? space : min(space * 0.64, ceil(name.intrinsicContentSize.width) + 6)
-    icon.place(10, 0, zoom.size + 5, bounds.height)
+    icon.place(10, 0, zoomSize + 5, bounds.height)
     let h = ceil(name.intrinsicContentSize.height)
     name.place(start, floor((bounds.height - h) / 2), width, h)
     directory.place(start + width + 8, floor((bounds.height - h) / 2), space - width - 8, h)
   }
+}
+
+private func fileResult(_ row: Row, _ zoom: PaneZoom) -> NSView {
+  let cell = FileResultCell(frame: .zero)
+  cell.configure(row, zoom)
   return cell
 }
 
-func classResult(_ row: Row, _ zoom: PaneZoom) -> NSView {
-  let v = Surface()
-  let kind = row.str(3)
-  let color: C
-  switch kind {
-  case "enum", "enum class": color = C(0xddaa65)
-  case "interface", "trait", "protocol": color = C(0x95c986)
-  case "object", "actor": color = C(0xc49be9)
-  default: color = C(0x80b3ef)
+private final class ClassResultCell: NSTableCellView {
+  static let reuseID = NSUserInterfaceItemIdentifier("ClassResultCell")
+  private static let enumColor = C(0xddaa65)
+  private static let ifaceColor = C(0x95c986)
+  private static let objectColor = C(0xc49be9)
+  private static let defaultColor = C(0x80b3ef)
+  let badge = label("", ink)
+  let name = label("", ink)
+  let type = label("")
+  let file = label("")
+  private var diameter: CGFloat = 16
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    identifier = Self.reuseID
+    badge.alignment = .center
+    file.alignment = .right
+    add(badge, name, type, file)
   }
-  let badge = label(String(kind.prefix(1)).uppercased(), color)
-  badge.alignment = .center
-  badge.bg(color.withAlphaComponent(0.16))
-  let size = zoom.labelSize
-  let diameter = ceil(size * 1.32)
-  badge.layer?.cornerRadius = diameter / 2
-  badge.font = .systemFont(ofSize: size * 0.8, weight: .bold)
-  let name = label(row.str(2), ink)
-  let type = label(kind)
-  let file = label(row.str(0).name + ":" + String(row.num(1)))
-  name.font = .systemFont(ofSize: size, weight: .medium)
-  for field in [type, file] { field.font = .systemFont(ofSize: max(11, size - 1)) }
-  file.alignment = .right
-  v.toolTip = row.str(0) + ":" + String(row.num(1))
-  v.add(badge, name, type, file)
-  v.resize = { [weak v] in
-    guard let v else { return }
-    let w = v.bounds.width
-    let h = v.bounds.height
+  required init?(coder: NSCoder) { fatalError() }
+
+  func configure(_ row: Row, _ zoom: PaneZoom) {
+    let kind = row.str(3)
+    let color: C
+    switch kind {
+    case "enum", "enum class": color = Self.enumColor
+    case "interface", "trait", "protocol": color = Self.ifaceColor
+    case "object", "actor": color = Self.objectColor
+    default: color = Self.defaultColor
+    }
+    let size = zoom.labelSize
+    diameter = ceil(size * 1.32)
+    badge.stringValue = String(kind.prefix(1)).uppercased()
+    badge.textColor = color
+    badge.bg(color.withAlphaComponent(0.16))
+    badge.layer?.cornerRadius = diameter / 2
+    badge.font = uiFont(size * 0.8, .bold)
+    name.stringValue = row.str(2)
+    name.font = uiFont(size, .medium)
+    type.stringValue = kind
+    let subFont = uiFont(max(11, size - 1))
+    type.font = subFont
+    file.stringValue = row.str(0).name + ":" + String(row.num(1))
+    file.font = subFont
+    toolTip = row.str(0) + ":" + String(row.num(1))
+    needsLayout = true
+  }
+
+  override func layout() {
+    super.layout()
+    let w = bounds.width
+    let h = bounds.height
     let start = diameter + 20
     let split = floor(w * 0.47)
     badge.place(9, (h - diameter) / 2, diameter, diameter)
@@ -320,5 +417,10 @@ func classResult(_ row: Row, _ zoom: PaneZoom) -> NSView {
       field.place(x, (h - height) / 2, width, height)
     }
   }
-  return v
+}
+
+func classResult(_ row: Row, _ zoom: PaneZoom) -> NSView {
+  let cell = ClassResultCell(frame: .zero)
+  cell.configure(row, zoom)
+  return cell
 }

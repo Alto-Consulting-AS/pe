@@ -1,5 +1,73 @@
 import Cocoa
 
+private let ignoredFolders: Set<String> = [
+  ".git", "node_modules", "target", ".idea", ".DS_Store", "__pycache__", ".build", "build",
+]
+
+private final class TreeRowCell: NSTableCellView {
+  static let reuseID = NSUserInterfaceItemIdentifier("TreeRowCell")
+  private static let ignoredColor = C(0xb2a569)
+  private static let openDirColor = C(0xe5efff)
+  private static let closedDirColor = C(0xd1dbee)
+  let arrow = NSImageView()
+  let icon = NSImageView()
+  let name = label("", ink)
+  private var leftOffset: CGFloat = 0
+  private var listHeight: CGFloat = 24
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    identifier = Self.reuseID
+    name.autoresizingMask = [.width]
+    add(arrow, icon, name)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func configure(
+    path p: String, dir: Bool, depth: Int, isOpen: Bool, status: String, zoom: PaneZoom,
+    tableWidth: CGFloat
+  ) {
+    let textSize = zoom.size
+    let h = zoom.rowHeight
+    listHeight = h
+    let scale = textSize / 13
+    let x = CGFloat(depth) * min(21, 15 * scale) + 9
+    let baseName = (p as NSString).lastPathComponent
+    let style = ExplorerIcon.style(baseName, folder: dir, expanded: isOpen)
+    if dir {
+      arrow.image = symbolImage(
+        isOpen ? "chevron.down" : "chevron.right", pointSize: 9 * scale, weight: .semibold)
+      arrow.contentTintColor = isOpen ? ink : muted
+      arrow.isHidden = false
+    } else {
+      arrow.image = nil
+      arrow.isHidden = true
+    }
+    icon.image =
+      symbolImage(style.symbol, pointSize: textSize, weight: .medium)
+      ?? symbolImage("doc", pointSize: textSize, weight: .medium)
+    icon.contentTintColor = style.color
+    let color: C
+    switch status {
+    case "!!": color = Self.ignoredColor
+    case "??", "A": color = green
+    case "": color = dir ? (isOpen ? Self.openDirColor : Self.closedDirColor) : ink
+    default: color = status.contains("U") || status.contains("D") ? red : accent
+    }
+    name.stringValue = baseName
+    name.textColor = color
+    name.font = uiFont(textSize, dir && isOpen ? .semibold : .regular)
+    let sz = 16 * scale
+    let top = (h - sz) / 2
+    arrow.place(x, top, 10 * scale, sz)
+    icon.place(x + 14 * scale, top, 17 * scale, sz)
+    leftOffset = x + 37 * scale
+    let width = bounds.width > 0 ? bounds.width : tableWidth
+    name.place(leftOffset, 3, max(0, width - leftOffset - 8), h - 6)
+    toolTip = p
+  }
+}
+
 extension Project {
   func rebuild(_ reveal: String = "") {
     if standalone {
@@ -8,22 +76,28 @@ extension Project {
     }
     var rows = Rows()
     func visit(_ folder: String, _ depth: Int) {
-      guard depth < 80 else { return }
-      let entries =
-        (try? fm.contentsOfDirectory(
-          at: folder.url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? []
+      guard depth < 80, let dir = opendir(folder) else { return }
+      defer { closedir(dir) }
       var children = [(String, Bool)]()
-      for u in entries {
-        if !hidden
-          && [
-            ".git", "node_modules", "target", ".idea", ".DS_Store", "__pycache__", ".build",
-            "build",
-          ].contains(u.lastPathComponent)
-        {
-          continue
+      let prefix = folder == "/" ? "/" : folder + "/"
+      while let entry = readdir(dir) {
+        let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+          ptr.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) {
+            String(cString: $0)
+          }
         }
-        let v = try? u.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        children.append((u.path, v?.isDirectory == true && v?.isSymbolicLink != true))
+        if name == "." || name == ".." { continue }
+        if !hidden && ignoredFolders.contains(name) { continue }
+        let path = prefix + name
+        let isDir: Bool
+        switch Int32(entry.pointee.d_type) {
+        case DT_DIR: isDir = true
+        case DT_LNK, DT_REG: isDir = false
+        default:
+          var st = Darwin.stat()
+          isDir = Darwin.lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+        }
+        children.append((path, isDir))
       }
       for (p, d) in children.sorted(by: {
         $0.1 != $1.1 ? $0.1 : $0.0.localizedStandardCompare($1.0) == .orderedAscending
@@ -37,50 +111,25 @@ extension Project {
     tree.items = rows
     if let i = rows.firstIndex(where: { $0.str(0) == old }) { tree.pick(i) }
   }
-  func treeRow(_ row: Row) -> NSView {
+  func treeCell(in table: NSTableView, row: Row) -> NSView {
+    let cell =
+      (table.makeView(withIdentifier: TreeRowCell.reuseID, owner: nil) as? TreeRowCell)
+      ?? TreeRowCell(frame: .zero)
     let p = row.str(0)
     let dir = row[1] as! Bool
-    let textSize = tree.zoom.size
-    let listHeight = tree.zoom.rowHeight
-    let scale = textSize / 13
-    let x = CGFloat(row.num(2)) * min(21, 15 * scale) + 9
-    let v = NSView()
-    let isOpen = expanded.contains(p)
-    let style = ExplorerIcon.style(p.name, folder: dir, expanded: isOpen)
-    let arrow = NSImageView()
-    if dir {
-      arrow.image = NSImage(
-        systemSymbolName: isOpen ? "chevron.down" : "chevron.right",
-        accessibilityDescription: isOpen ? "Expanded" : "Collapsed")
-      arrow.contentTintColor = isOpen ? ink : muted
-      arrow.symbolConfiguration = .init(pointSize: 9 * scale, weight: .semibold)
-    }
-    let icon = NSImageView()
-    icon.image =
-      NSImage(systemSymbolName: style.symbol, accessibilityDescription: nil)
-      ?? NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
-    icon.contentTintColor = style.color
-    icon.symbolConfiguration = .init(pointSize: textSize, weight: .medium)
-    let status = statuses[p] ?? ""
-    let color: C
-    switch status {
-    case "!!": color = C(0xb2a569)
-    case "??", "A": color = green
-    case "": color = dir ? (isOpen ? C(0xe5efff) : C(0xd1dbee)) : ink
-    default: color = status.contains("U") || status.contains("D") ? red : accent
-    }
-    let name = label(p.name, color)
-    let size = 16 * scale
-    let top = (listHeight - size) / 2
-    arrow.place(x, top, 10 * scale, size)
-    icon.place(x + 14 * scale, top, 17 * scale, size)
-    let left = x + 37 * scale
-    name.place(left, 3, max(0, tree.table.bounds.width - left - 8), listHeight - 6)
-    name.autoresizingMask = [.width]
-    name.font = .systemFont(ofSize: textSize, weight: dir && isOpen ? .semibold : .regular)
-    v.add(arrow, icon, name)
-    v.toolTip = p
-    return v
+    cell.configure(
+      path: p, dir: dir, depth: row.num(2), isOpen: expanded.contains(p),
+      status: statuses[p] ?? "", zoom: tree.zoom, tableWidth: tree.table.bounds.width)
+    return cell
+  }
+  func treeRow(_ row: Row) -> NSView {
+    let cell = TreeRowCell(frame: .zero)
+    let p = row.str(0)
+    let dir = row[1] as! Bool
+    cell.configure(
+      path: p, dir: dir, depth: row.num(2), isOpen: expanded.contains(p),
+      status: statuses[p] ?? "", zoom: tree.zoom, tableWidth: tree.table.bounds.width)
+    return cell
   }
   @objc func treeClick() { clickTree(tree.table.clickedRow, repeated: false) }
   @objc func treeDoubleClick() { clickTree(tree.table.clickedRow, repeated: true) }
@@ -267,14 +316,12 @@ extension Project {
       return
     }
     guard save() else { return }
-    guard let a = try? fm.attributesOfItem(atPath: p),
-      a[.type] as? FileAttributeType == .typeRegular
-    else {
+    guard let st = fileStat(p), st.isRegular else {
       statusMessage("Unable to open " + p)
       return
     }
-    let initialStamp = stamp(p)
-    let big = size(p) > 8_388_608
+    let initialStamp = st.stamp
+    let big = st.size > 8_388_608
     var text = ""
     if !big {
       do {
@@ -301,12 +348,23 @@ extension Project {
     if !opened.contains(p) { opened.append(p) }
     recent.removeAll { $0 == p }
     recent.insert(p, at: 0)
+    if recent.count > 100 { recent.removeSubrange(100...) }
+    if positions.count > 400 {
+      let keep = Set(opened)
+      positions = positions.filter { keep.contains($0.key) }
+    }
+    if origins.count > 400 {
+      let keep = Set(opened)
+      origins = origins.filter { keep.contains($0.key) }
+    }
     path = p
     code.file = p
     saved = initialStamp
     large = big
     dirty = false
     following = false
+    loading = false
+    updateTimer()
     code.isEditable = !big
     code.allowsUndo = !big
     code.offset = 0
@@ -315,18 +373,24 @@ extension Project {
     win.title = p.name + "   —   " + root.name
     win.isDocumentEdited = false
     if code.blame != nil { code.showBlame(false) }
-    code.load(text)
+    code.load(text, colorizeNow: false)
     if !big && annotated.contains(p) { code.showBlame(true) }
-    scroll.contentView.scroll(to: .zero)
     if big {
+      scroll.contentView.scroll(to: .zero)
       startIndex()
+    } else if let n = line {
+      code.jump(n, col, length)
+      markers()
     } else {
-      if let n = line {
-        code.jump(n, col, length)
-      } else if let sel = positions[p], NSMaxRange(sel) <= code.body.length {
+      let targetOrigin: NSPoint
+      if let sel = positions[p], NSMaxRange(sel) <= code.body.length {
         code.setSelectedRange(sel)
-        if let pos = origins[p] { scroll.contentView.scroll(to: pos) }
+        targetOrigin = origins[p] ?? .zero
+      } else {
+        targetOrigin = .zero
       }
+      scroll.contentView.scroll(to: targetOrigin)
+      code.colorize()
       markers()
     }
     if let visible = tree.items.firstIndex(where: { $0.str(0) == p }) {
@@ -353,12 +417,18 @@ extension Project {
       s.code.needsDisplay = true
     }
   }
+  private func updateActiveTabDirty() {
+    for case let tab as EditorTab in tabView.subviews where tab.toolTip == path {
+      tab.setDirty(dirty)
+      break
+    }
+  }
   func textDidChange(_ notification: Notification) {
     code.blame?.refresh(code, delayed: true)
     if !dirty {
       dirty = true
       win.isDocumentEdited = true
-      tabBar()
+      updateActiveTabDirty()
     }
     info()
   }
@@ -375,6 +445,7 @@ extension Project {
     let caret = "\(n):\(pos-code.starts[i]+1)"
     if position.stringValue != caret { position.stringValue = caret }
     if large {
+      ensureLargeViews()
       slider.doubleValue = Double(code.offset) / Double(max(1, lines - 1))
       let summary = (loading ? "Indexing" : "Read-only") + " · \(lines)"
       if pageSummary.stringValue != summary { pageSummary.stringValue = summary }
@@ -398,8 +469,9 @@ extension Project {
       saved = stamp(path)
       dirty = false
       win.isDocumentEdited = false
-      tabBar()
+      updateActiveTabDirty()
       markers()
+      refreshGit()
       return true
     } catch {
       alert(error.localizedDescription)
@@ -419,9 +491,11 @@ extension Project {
   func windowWillClose(_ notification: Notification) {
     closeRequested = true
     gitToken += 1
-    call("ticket", ["ticket": logFilters.ticket, "gen": -1])
+    if gitViewsLoaded { call("ticket", ["ticket": logFilters.ticket, "gen": -1]) }
     code.blame?.detach()
+    stopWatcher()
     timer?.invalidate()
+    timer = nil
     difference?.win.close()
     finder?.win.close()
     persist()
@@ -429,23 +503,30 @@ extension Project {
     app.projects.removeAll { $0 === self }
     if !app.quitting { app.recordWindows() }
   }
+  func onFileSystemChange() {
+    if NSApp.modalWindow != nil || branchBusy || closeRequested { return }
+    if showGit || win.isKeyWindow { refreshGit() }
+    difference?.poll()
+    checkDiskChange()
+  }
+  func checkDiskChange() {
+    guard !path.isEmpty, !dirty, let st = fileStat(path), st.stamp != saved else { return }
+    if large && st.size > (Int(saved.split(separator: "-").dropFirst().first ?? "") ?? 0) {
+      saved = st.stamp
+      loading = true
+      updateTimer()
+      call("index", ["p": path, "id": id])
+    } else {
+      let old = win.firstResponder
+      openFile(path, force: true)
+      win.makeFirstResponder(old)
+    }
+  }
   func poll() {
     if NSApp.modalWindow != nil || branchBusy { return }
     if showGit || win.isKeyWindow { refreshGit() }
     difference?.poll()
-    if path.isEmpty { return }
-    let new = stamp(path)
-    if new != saved && !dirty && !new.isEmpty {
-      if large && size(path) > (Int(saved.split(separator: "-").dropFirst().first ?? "") ?? 0) {
-        saved = new
-        loading = true
-        call("index", ["p": path, "id": id])
-      } else {
-        let old = win.firstResponder
-        openFile(path, force: true)
-        win.makeFirstResponder(old)
-      }
-    }
+    checkDiskChange()
     if large && loading { progress() }
   }
   func cancelIndex() {
@@ -461,6 +542,7 @@ extension Project {
     id = UUID().uuidString
     lines = 1
     loading = true
+    updateTimer()
     searchQuery = ""
     lastMatch = -1
     nextByte = 0
@@ -476,10 +558,12 @@ extension Project {
     if !r.error.isEmpty {
       statusMessage(r.error)
       loading = false
+      updateTimer()
       return
     }
     lines = r.row.num(0)
     loading = r.row[2] as? Bool ?? false
+    updateTimer()
     info()
     if let n = pendingLine, n < lines || !loading {
       pendingLine = nil
@@ -490,6 +574,7 @@ extension Project {
   }
   @objc func scrub() {
     following = false
+    updateTimer()
     page(Int(slider.doubleValue * Double(max(0, lines - 1))))
   }
   func page(_ n: Int, find: String = "", byte: Int = 0) {
@@ -505,7 +590,7 @@ extension Project {
       s.nextByte = r.row.num(4)
       s.firstByte = byte
       s.code.offset = r.row.num(0)
-      s.code.load(r.row.str(2))
+      s.code.load(r.row.str(2), colorizeNow: false)
       s.scroll.contentView.scroll(to: .zero)
       s.code.jump(0)
       if !find.isEmpty {

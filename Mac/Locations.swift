@@ -1,5 +1,39 @@
 import Cocoa
 
+private final class LocationRowCell: NSTableCellView {
+  static let reuseID = NSUserInterfaceItemIdentifier("LocationRowCell")
+  let icon = NSImageView()
+  let name = label("", ink)
+  let detail = label("")
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    identifier = Self.reuseID
+    name.font = uiFont(14, .medium)
+    add(icon, name, detail)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func configure(_ row: Row) {
+    let path = row.str(0)
+    let isFolder = row[1] as? Bool == true
+    icon.image = symbolImage(isFolder ? "folder.fill" : "doc.text", pointSize: 16, weight: .regular)
+    icon.contentTintColor = isFolder ? accent : green
+    let ns = path as NSString
+    name.stringValue = ns.lastPathComponent
+    detail.stringValue = ns.abbreviatingWithTildeInPath
+    needsLayout = true
+  }
+
+  override func layout() {
+    super.layout()
+    let width = (bounds.width > 0 ? bounds.width : 600) - 74
+    icon.place(18, 14, 23, 23)
+    name.place(54, 24, width, 20)
+    detail.place(54, 5, width, 17)
+  }
+}
+
 final class Locations: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
   let win = makeWindow("Recent Locations", 680, 464)
   let search = NSSearchField()
@@ -36,24 +70,15 @@ final class Locations: NSObject, NSWindowDelegate, NSSearchFieldDelegate {
     }
     list.table.rowHeight = 50
     list.render = { _, row in
-      let path = row.str(0)
-      let v = Surface()
-      let icon = NSImageView()
-      let isFolder = row[1] as? Bool == true
-      icon.image = NSImage(
-        systemSymbolName: isFolder ? "folder.fill" : "doc.text",
-        accessibilityDescription: isFolder ? "Folder" : "File")
-      icon.contentTintColor = isFolder ? accent : green
-      let name = label((path as NSString).lastPathComponent, ink)
-      name.font = .systemFont(ofSize: 14, weight: .medium)
-      let detail = label((path as NSString).abbreviatingWithTildeInPath)
-      v.add(icon, name, detail)
-      v.resize = { [weak v] in
-        let width = (v?.bounds.width ?? 600) - 74
-        icon.place(18, 14, 23, 23)
-        name.place(54, 24, width, 20)
-        detail.place(54, 5, width, 17)
-      }
+      let v = LocationRowCell(frame: .zero)
+      v.configure(row)
+      return v
+    }
+    list.reuse = { table, _, row in
+      let v =
+        (table.makeView(withIdentifier: LocationRowCell.reuseID, owner: nil) as? LocationRowCell)
+        ?? LocationRowCell(frame: .zero)
+      v.configure(row)
       return v
     }
     list.open = { [weak self] _ in self?.openSelection() }

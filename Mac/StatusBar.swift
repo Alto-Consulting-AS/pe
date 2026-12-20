@@ -1,7 +1,35 @@
 import Cocoa
 
 private let statusInk = C(0xbfc1c4)
-private let statusFace = NSFont.systemFont(ofSize: 13, weight: .regular)
+private let statusFace = uiFont(13, .regular)
+private let statusTruncatingStyle: NSMutableParagraphStyle = {
+  let style = NSMutableParagraphStyle()
+  style.lineBreakMode = .byTruncatingMiddle
+  return style
+}()
+private let statusAttrs: [NSAttributedString.Key: Any] = [
+  .font: statusFace, .foregroundColor: statusInk,
+]
+private let statusClippedAttrs: [NSAttributedString.Key: Any] = [
+  .font: statusFace, .foregroundColor: statusInk, .paragraphStyle: statusTruncatingStyle,
+]
+private let statusBranchIcon: NSImage = NSImage(
+  size: NSSize(width: 19, height: 16), flipped: false
+) { _ in
+  statusInk.setStroke()
+  let p = NSBezierPath()
+  p.lineWidth = 1.3
+  p.move(to: NSPoint(x: 4, y: 1))
+  p.line(to: NSPoint(x: 4, y: 11))
+  p.move(to: NSPoint(x: 4, y: 4))
+  p.curve(
+    to: NSPoint(x: 12, y: 9), controlPoint1: NSPoint(x: 5, y: 8),
+    controlPoint2: NSPoint(x: 12, y: 3))
+  p.appendOval(in: R(x: 2, y: 11, width: 4, height: 4))
+  p.appendOval(in: R(x: 10, y: 9, width: 4, height: 4))
+  p.stroke()
+  return true
+}
 
 // The path changes on file switches, not on each caret movement.
 final class BreadcrumbButton: Button {
@@ -10,9 +38,6 @@ final class BreadcrumbButton: Button {
   private var fileIcon: NSImage?
   private var current: String?
   private(set) var pathWidth: CGFloat = 0
-  private let attrs: [NSAttributedString.Key: Any] = [
-    .font: statusFace, .foregroundColor: statusInk,
-  ]
 
   func update(root: String, path: String) {
     guard current != path else { return }
@@ -20,15 +45,14 @@ final class BreadcrumbButton: Button {
     let relative = path.rel(root)
     parts = path.hasPrefix(root + "/") || path.isEmpty ? [root.name] : []
     parts += relative.split(separator: "/").map(String.init)
-    widths = parts.map { ceil(($0 as NSString).size(withAttributes: attrs).width) }
+    widths = parts.map { ceil(($0 as NSString).size(withAttributes: statusAttrs).width) }
     fileIcon = nil
     if !path.isEmpty {
       let symbol = ExplorerIcon.style(path.name, folder: false, expanded: false).symbol
       let plain =
-        symbol == "doc" || ["rs", "log", "txt"].contains(path.url.pathExtension.lowercased())
-      fileIcon = NSImage(
-        systemSymbolName: plain ? "text.alignleft" : symbol, accessibilityDescription: nil)?
-        .withSymbolConfiguration(.init(paletteColors: [statusInk]))
+        symbol == "doc" || ["rs", "log", "txt"].contains(path.ns.pathExtension.lowercased())
+      fileIcon = symbolImage(
+        plain ? "text.alignleft" : symbol, pointSize: 13, weight: .regular, tint: statusInk)
     }
     pathWidth =
       widths.reduce(0, +) + CGFloat(max(0, parts.count - 1)) * 24 + (fileIcon == nil ? 0 : 21)
@@ -56,13 +80,9 @@ final class BreadcrumbButton: Button {
     func text(_ name: String, _ width: CGFloat) {
       let available = max(0, bounds.width - x)
       if width <= available {
-        name.draw(at: NSPoint(x: x, y: y), withAttributes: attrs)
+        name.draw(at: NSPoint(x: x, y: y), withAttributes: statusAttrs)
       } else {
-        let style = NSMutableParagraphStyle()
-        style.lineBreakMode = .byTruncatingMiddle
-        var clipped = attrs
-        clipped[.paragraphStyle] = style
-        name.draw(in: R(x: x, y: y, width: available, height: 18), withAttributes: clipped)
+        name.draw(in: R(x: x, y: y, width: available, height: 18), withAttributes: statusClippedAttrs)
       }
       x += width
     }
@@ -100,8 +120,8 @@ final class BreadcrumbButton: Button {
 
 extension Project {
   func setupStatus() {
-    statusBar.bg(EditorTab.strip)
-    statusBar.add(show, footer, position, encoding, git, slider, tail, pageSummary)
+    statusBar.fillColor = EditorTab.strip
+    statusBar.add(show, footer, position, encoding, git)
     show.run = { [weak self] in self?.toggleTree() }
     show.isBordered = false
     show.target = show
@@ -111,9 +131,6 @@ extension Project {
       field.font = statusFace
       field.textColor = statusInk
     }
-    pageSummary.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-    pageSummary.alignment = .right
-    pageSummary.toolTip = "Read-only · total lines"
     position.alignment = .right
     position.toolTip = "Line and column"
     encoding.toolTip = "File encoding"
@@ -122,21 +139,7 @@ extension Project {
     git.contentTintColor = statusInk
     git.imagePosition = .imageLeading
     git.cell?.lineBreakMode = .byTruncatingMiddle
-    git.image = NSImage(size: NSSize(width: 19, height: 16), flipped: false) { _ in
-      statusInk.setStroke()
-      let p = NSBezierPath()
-      p.lineWidth = 1.3
-      p.move(to: NSPoint(x: 4, y: 1))
-      p.line(to: NSPoint(x: 4, y: 11))
-      p.move(to: NSPoint(x: 4, y: 4))
-      p.curve(
-        to: NSPoint(x: 12, y: 9), controlPoint1: NSPoint(x: 5, y: 8),
-        controlPoint2: NSPoint(x: 12, y: 3))
-      p.appendOval(in: R(x: 2, y: 11, width: 4, height: 4))
-      p.appendOval(in: R(x: 10, y: 9, width: 4, height: 4))
-      p.stroke()
-      return true
-    }
+    git.image = statusBranchIcon
     git.isHidden = true
   }
 
@@ -169,10 +172,11 @@ extension Project {
       position.place(end - space, 6, space, 18)
       end -= space + 12
     }
-    pageSummary.isHidden = !large
-    slider.isHidden = !large
-    tail.isHidden = !large
     if large {
+      ensureLargeViews()
+      pageSummary.isHidden = false
+      slider.isHidden = false
+      tail.isHidden = false
       tail.title = following ? "✓ Follow" : "Follow"
       tail.place(end - 76, 3, 76, 24)
       end -= 86
@@ -181,6 +185,10 @@ extension Project {
       end -= span + 10
       pageSummary.place(end - 148, 6, 148, 17)
       end -= 160
+    } else if largeViewsLoaded {
+      pageSummary.isHidden = true
+      slider.isHidden = true
+      tail.isHidden = true
     }
     show.update(root: root, path: path)
     show.place(14, 0, min(show.pathWidth + 2, end - 14), 30)

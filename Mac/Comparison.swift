@@ -61,14 +61,19 @@ struct DiffNumbers {
   }
 }
 
+private var diffParagraphStyleCache = [CGFloat: NSParagraphStyle]()
+
 extension Code {
   var inDiff: Bool { paneZoom.role == .diff }
   var caretLine: Int { line(selectedRange().location) }
   var diffHeight: CGFloat { ceil(textSize * 1.55) }
   var diffParagraphStyle: NSParagraphStyle {
+    let h = diffHeight
+    if let cached = diffParagraphStyleCache[h] { return cached }
     let style = NSMutableParagraphStyle()
-    style.minimumLineHeight = diffHeight
-    style.maximumLineHeight = diffHeight
+    style.minimumLineHeight = h
+    style.maximumLineHeight = h
+    diffParagraphStyleCache[h] = style
     return style
   }
   func spaceDiffLines() {
@@ -86,7 +91,7 @@ extension Code {
     preferredColumn = desired
   }
   var diffTop: CGFloat { textContainerOrigin.y - visibleRect.minY }
-  func loadComparison(_ data: Row, _ runs: Rows, _ kinds: [UInt8]) {
+  func loadComparison(_ data: Row, _ runs: Rows, _ kinds: [UInt8], colorizeNow: Bool = true) {
     let side = isLeft ? 2 : 3
     mapping = DiffLines(kinds, left: isLeft)
     numbers = DiffNumbers()
@@ -98,7 +103,7 @@ extension Code {
       numbers.append(start: start, count: count, capacity: mapping.count)
       bands.append(contentsOf: repeatElement(UInt8(run.num(0)), count: count))
     }
-    load(data.str(0))
+    load(data.str(0), colorizeNow: colorizeNow)
     highlights = data.rows(1).map { mark in
       NSRange(location: starts[mark.num(0)] + mark.num(1), length: mark.num(2))
     }
@@ -124,12 +129,20 @@ extension Code {
 }
 
 final class Connectors: NSView {
+  private static let numberColor = C(0x818587)
+  private static let dividerColor = C.white.withAlphaComponent(0.07)
+  private var cachedTextSize: CGFloat = -1
+  private var normalAttrs: [NSAttributedString.Key: Any] = [:]
+  private var currentAttrs: [NSAttributedString.Key: Any] = [:]
+  private var digitWidth: CGFloat = 0
+  private var digitHeight: CGFloat = 0
   weak var left: Code?
   weak var right: Code?
   var runs = [(start: Int, end: Int, kind: Int)]()
   override var isFlipped: Bool { true }
+  override var isOpaque: Bool { true }
   func configure(_ kinds: [UInt8]) {
-    runs.removeAll()
+    runs.removeAll(keepingCapacity: true)
     for (i, k) in kinds.enumerated() where (1...3).contains(k) {
       if let last = runs.last, last.kind == Int(k) && last.end == i {
         runs[runs.count - 1].end += 1
@@ -138,6 +151,33 @@ final class Connectors: NSView {
       }
     }
     needsDisplay = true
+  }
+  func configure(runs source: Rows) {
+    runs.removeAll(keepingCapacity: true)
+    var row = 0
+    for entry in source {
+      let k = entry.num(0)
+      let count = entry.num(1)
+      if (1...3).contains(k), count > 0 {
+        if let last = runs.last, last.kind == k && last.end == row {
+          runs[runs.count - 1].end += count
+        } else {
+          runs.append((row, row + count, k))
+        }
+      }
+      row += count
+    }
+    needsDisplay = true
+  }
+  private func ensureMetrics(_ textSize: CGFloat) {
+    guard cachedTextSize != textSize else { return }
+    cachedTextSize = textSize
+    let font = mono(max(8, textSize - 2))
+    normalAttrs = [.font: font, .foregroundColor: Self.numberColor]
+    currentAttrs = [.font: font, .foregroundColor: C.white]
+    let sz = ("0" as NSString).size(withAttributes: normalAttrs)
+    digitWidth = sz.width
+    digitHeight = sz.height
   }
   override func draw(_ dirty: R) {
     guard let l = left, let r = right else { return }
@@ -176,24 +216,22 @@ final class Connectors: NSView {
       diffColors[run.kind].setFill()
       p.fill()
     }
+    ensureMetrics(l.textSize)
+    let yOff = (h - digitHeight) / 2
     for (v, top, x) in [(l, lt, w / 2 - 10), (r, rt, w - 10)] {
       let start = max(0, Int(-top / h))
       let end = min(v.numbers.count, start + Int(bounds.height / h) + 2)
       guard start < end else { continue }
       let activeLine = v === window?.firstResponder ? v.caretLine : -1
-      let font = mono(max(8, v.textSize - 2))
-      let normal: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: C(0x818587)]
-      let current: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: C.white]
       for i in start..<end where v.numbers[i] > 0 {
         let n = String(v.numbers[i])
-        let attrs = i == activeLine ? current : normal
-        let size = n.size(withAttributes: attrs)
+        let attrs = i == activeLine ? currentAttrs : normalAttrs
         n.draw(
-          at: .init(x: x - size.width, y: top + CGFloat(i) * h + (h - size.height) / 2),
+          at: .init(x: x - CGFloat(n.count) * digitWidth, y: top + CGFloat(i) * h + yOff),
           withAttributes: attrs)
       }
     }
-    C.white.withAlphaComponent(0.07).setFill()
+    Self.dividerColor.setFill()
     for x in [CGFloat(0), w - 1] { R(x: x, y: 0, width: 1, height: bounds.height).fill() }
   }
 }
