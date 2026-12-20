@@ -1,0 +1,683 @@
+use super::*;
+use similar::{ChangeTag, TextDiff};
+use std::process::Command;
+fn command(p: &str) -> Command {
+    let mut cmd = Command::new("/usr/bin/git");
+    cmd.current_dir(p).args([
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "core.fsmonitor=false",
+    ]);
+    cmd
+}
+fn git(p: &str, args: &[&str]) -> Result<String, String> {
+    let r = command(p).args(args).output().map_err(err)?;
+    if !r.status.success() {
+        return Err(String::from_utf8_lossy(&r.stderr).trim().into());
+    }
+    Ok(String::from_utf8(r.stdout)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+fn snapshot(p: &str, rev: &str, file: &str) -> Result<String, String> {
+    if rev.is_empty() {
+        return Ok(String::new());
+    }
+    let local = std::path::Path::new(p).join(file);
+    let obj = format!("{rev}:{file}");
+    let size = if rev == "local" {
+        match fs::metadata(&local) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(e) => return Err(err(e)),
+        }
+    } else {
+        match git(p, &["cat-file", "-s", &obj]) {
+            Ok(v) => v.trim().parse().map_err(err)?,
+            Err(_) => return Ok(String::new()),
+        }
+    };
+    if size > 8388608 {
+        return Err("Diff limit is 8 MiB per version".into());
+    }
+    let t = if rev == "local" {
+        fs::read_to_string(local).map_err(err)?
+    } else {
+        git(p, &["cat-file", "blob", &obj])?
+    };
+    if t.contains('\0') {
+        return Err("Binary file".into());
+    }
+    Ok(t)
+}
+fn words(a: &str, b: &str) -> [Vec<[usize; 2]>; 2] {
+    let mut offsets = [0, 0];
+    let mut out = [vec![], vec![]];
+    if a.len() + b.len() > 4096 {
+        return out;
+    }
+    for c in TextDiff::from_words(a, b).iter_all_changes() {
+        let n = c.value().encode_utf16().count();
+        for i in 0..2 {
+            if c.tag() == [ChangeTag::Insert, ChangeTag::Delete][i] {
+                continue;
+            }
+            if c.tag() != ChangeTag::Equal {
+                out[i].push([offsets[i], n])
+            }
+            offsets[i] += n
+        }
+    }
+    out
+}
+// Send contiguous text per side, a run per change type, and sparse word marks.
+// This avoids constructing thousands of nested arrays on both sides of the bridge.
+#[derive(Default)]
+struct Side {
+    text: String,
+    marks: Vec<[usize; 3]>,
+    line: usize,
+}
+impl Side {
+    fn append(&mut self, text: &str, marks: &[[usize; 2]]) {
+        self.text.push_str(text);
+        self.text.push('\n');
+        self.marks
+            .extend(marks.iter().map(|[col, len]| [self.line, *col, *len]));
+        self.line += 1;
+    }
+    fn finish(self) -> Value {
+        Value::Array(vec![Value::String(self.text), json!(self.marks)])
+    }
+}
+fn display_line<'a>(lines: &[&'a str], number: usize) -> std::borrow::Cow<'a, str> {
+    if number == 0 {
+        return "".into();
+    }
+    let t = lines[number - 1];
+    if t.ends_with('\n') {
+        t.trim_end_matches(['\r', '\n']).into()
+    } else {
+        format!("{t} ⏎̸").into()
+    }
+}
+fn diff(a: &str, b: &str, ignore: bool, fold: bool) -> Result<Value, String> {
+    if memchr::memchr_iter(b'\n', a.as_bytes()).count()
+        + memchr::memchr_iter(b'\n', b.as_bytes()).count()
+        > 100000
+    {
+        return Err("Diff exceeds 100,000 combined lines".into());
+    }
+    let left: Vec<_> = a.split_inclusive('\n').collect();
+    let right: Vec<_> = b.split_inclusive('\n').collect();
+    let normalized = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|s| s.split_whitespace().collect::<String>())
+            .collect::<Vec<_>>()
+    };
+    let (x, y, xx, yy);
+    let (first, second) = if ignore {
+        x = normalized(&left);
+        y = normalized(&right);
+        xx = x.iter().map(String::as_str).collect::<Vec<_>>();
+        yy = y.iter().map(String::as_str).collect::<Vec<_>>();
+        (&xx, &yy)
+    } else {
+        (&left, &right)
+    };
+    // Compare slices directly. Myers skips equal prefixes and suffixes
+    // without first allocating a hash table for every distinct source line.
+    let ops = similar::capture_diff_slices_deadline(
+        similar::Algorithm::Myers,
+        first,
+        second,
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(800)),
+    );
+    let mut runs = Vec::<[usize; 4]>::new();
+    let mut changes = vec![];
+    let mut count = 0;
+    let mut lhs = Side::default();
+    let mut rhs = Side::default();
+    if !fold {
+        lhs.text.reserve(a.len());
+        rhs.text.reserve(b.len());
+    }
+    for op in ops {
+        let l = op.old_range();
+        let r = op.new_range();
+        let equal = op.tag() == similar::DiffTag::Equal;
+        if !equal {
+            changes.push(count)
+        }
+        let n = l.len().max(r.len());
+        for i in 0..n {
+            if fold && equal && n > 16 && i >= 5 && i < n - 5 {
+                if i == 5 {
+                    let t = format!("⋯  {} unchanged lines", n - 10);
+                    runs.push([4, 1, 0, 0]);
+                    lhs.append(&t, &[]);
+                    rhs.append(&t, &[]);
+                    count += 1;
+                }
+                continue;
+            }
+            let li = if i < l.len() { l.start + i + 1 } else { 0 };
+            let ri = if i < r.len() { r.start + i + 1 } else { 0 };
+            let u = display_line(&left, li);
+            let v = display_line(&right, ri);
+            let k = if equal {
+                0
+            } else if li == 0 {
+                1
+            } else if ri == 0 {
+                2
+            } else {
+                3
+            };
+            let marks = if k == 3 {
+                words(&u, &v)
+            } else {
+                [vec![], vec![]]
+            };
+            if li != 0 {
+                lhs.append(&u, &marks[0]);
+            }
+            if ri != 0 {
+                rhs.append(&v, &marks[1]);
+            }
+            if let Some(run) = runs.last_mut()
+                && run[0] == k
+            {
+                run[1] += 1;
+            } else {
+                runs.push([k, 1, li, ri]);
+            }
+            count += 1;
+        }
+    }
+    Ok(Value::Array(vec![
+        json!(runs),
+        json!(changes),
+        lhs.finish(),
+        rhs.finish(),
+    ]))
+}
+fn log_lines(a: &Value) -> Result<Vec<String>, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let root = s(a, "p");
+    let mut cmd = command(root);
+    let sort = match s(a, "order") {
+        "topo" => "--topo-order",
+        "author" => "--author-date-order",
+        _ => "--date-order",
+    };
+    cmd.args([
+        "log",
+        sort,
+        "--date=format:%d.%m.%Y",
+        "--format=%H%x1f%P%x1f%s%x1f%an%x1f%ad%x1f%D%x1f%ae",
+    ]);
+    let strings = |k: &str| {
+        a[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    };
+    let query = s(a, "q").trim().to_lowercase();
+    let limit = a["limit"].as_u64().unwrap_or(250) as usize;
+    if query.is_empty() {
+        cmd.arg(format!("-n{limit}"));
+    }
+    if let Some(t) = a["since"].as_i64() {
+        cmd.arg(format!("--since-as-filter=@{t}"));
+    }
+    if let Some(t) = a["until"].as_i64() {
+        cmd.arg(format!("--until=@{t}"));
+    }
+    cmd.arg("--fixed-strings");
+    for email in strings("authors") {
+        cmd.arg(format!("--author=<{email}>"));
+    }
+    let file = s(a, "file");
+    if strings("branches").next().is_some() {
+        for name in strings("branches") {
+            if name != "HEAD"
+                && !name.starts_with("refs/heads/")
+                && !name.starts_with("refs/remotes/")
+            {
+                return Err("Invalid branch".into());
+            }
+            cmd.arg(name);
+        }
+    } else if file.is_empty()
+        && matches!(query.len(), 40 | 64)
+        && query.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        // A full object ID from the blame link needs no history scan.
+        cmd.args(["--no-walk", &query]);
+    } else if file.is_empty() {
+        cmd.arg("--all");
+        if git(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+            cmd.arg("HEAD");
+        }
+    }
+    cmd.arg("--");
+    if file.is_empty() {
+        cmd.args(strings("paths"));
+    } else {
+        cmd.arg(file);
+    }
+    // A text match can be in the subject, author, ref or hash. Keep only
+    // the requested page in memory even when scanning the full history.
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(err)?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let _ = BufReader::new(stderr).read_to_end(&mut bytes);
+        bytes
+    });
+    let mut lines = Vec::new();
+    let mut stopped = false;
+    let mut failure = None;
+    for record in BufReader::new(stdout).split(b'\n') {
+        let bytes = match record {
+            Ok(b) => b,
+            Err(e) => {
+                failure = Some(err(e));
+                break;
+            }
+        };
+        if cancelled(a) {
+            failure = Some("Cancelled".to_owned());
+            break;
+        }
+        let line = String::from_utf8_lossy(&bytes);
+        if query.is_empty()
+            || line
+                .split('\x1f')
+                .enumerate()
+                .any(|(i, v)| i != 1 && v.to_lowercase().contains(&query))
+        {
+            lines.push(line.into_owned());
+            if lines.len() >= limit {
+                stopped = true;
+                break;
+            }
+        }
+    }
+    if stopped || failure.is_some() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(err)?;
+    let errors = errors.join().unwrap_or_default();
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if !stopped && !status.success() {
+        return Err(String::from_utf8_lossy(&errors).trim().to_string());
+    }
+    Ok(lines)
+}
+// Branch popup commands are explicit argv calls. Never force a checkout,
+// synthesize a merge, or push additional branches from push.default.
+fn branch_action(a: &Value) -> Result<Value, String> {
+    let p = s(a, "p");
+    let target = s(a, "target");
+    let branch = git(p, &["branch", "--show-current"])?;
+    let current = branch.trim();
+    let head = git(p, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
+    if current != s(a, "branch") || head.trim() != s(a, "head").trim() {
+        return Err("The current branch or commit changed. Reopen the branch menu.".into());
+    }
+    let run = |args: &[&str]| {
+        let out = command(p)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(args)
+            .output()
+            .map_err(err)?;
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if out.status.success() {
+            Ok(Value::String(message.trim().into()))
+        } else {
+            Err(message.trim().to_owned())
+        }
+    };
+    match s(a, "action") {
+        "new" => {
+            git(p, &["check-ref-format", "--branch", target])?;
+            if target.starts_with('-') || target.starts_with("@{") {
+                return Err("Invalid branch name".into());
+            }
+            run(&["switch", "-c", target])
+        }
+        "checkout" => {
+            if let Some(local) = target.strip_prefix("refs/heads/") {
+                run(&["switch", "--no-guess", "--", local])
+            } else if target.starts_with("refs/remotes/") {
+                run(&["switch", "--track", "--", target])
+            } else {
+                Err("Choose a local or remote branch.".into())
+            }
+        }
+        "detach" => {
+            let id = git(
+                p,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{target}^{{commit}}"),
+                ],
+            )?;
+            run(&["switch", "--detach", id.trim()])
+        }
+        "update" | "push" if !current.is_empty() => {
+            let name = format!("refs/heads/{current}");
+            let tracking = git(
+                p,
+                &[
+                    "for-each-ref",
+                    "--format=%(upstream:remotename)%09%(upstream:remoteref)",
+                    &name,
+                ],
+            )?;
+            let (remote, dest) = tracking
+                .trim_end_matches('\n')
+                .split_once('\t')
+                .filter(|(r, d)| !r.is_empty() && *r != "." && d.starts_with("refs/heads/"))
+                .ok_or("This branch has no remote upstream configured.")?;
+            if s(a, "action") == "push" {
+                run(&[
+                    "push",
+                    "--porcelain",
+                    "--no-follow-tags",
+                    "--",
+                    remote,
+                    &format!("{}:{dest}", head.trim()),
+                ])
+            } else {
+                run(&[
+                    "pull",
+                    "--ff-only",
+                    "--no-rebase",
+                    "--no-autostash",
+                    "--",
+                    remote,
+                    dest,
+                ])
+            }
+        }
+        _ => Err("Select a branch first.".into()),
+    }
+}
+// Porcelain v2 supplies the branch, HEAD and file states in one snapshot.
+// Keep paths NUL-delimited and split only the fixed fields before the path.
+fn status(a: &Value) -> Result<Value, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let output = git(
+        s(a, "p"),
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "--no-renames",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+    )?;
+    let mut branch = "";
+    let mut head = "";
+    let mut files = output.as_str();
+    while let Some(header) = files.strip_prefix("# ") {
+        let (line, rest) = header.split_once('\0').ok_or("Invalid Git status header")?;
+        if let Some(name) = line.strip_prefix("branch.head ") {
+            if name != "(detached)" {
+                branch = name;
+            }
+        }
+        if let Some(oid) = line.strip_prefix("branch.oid ") {
+            if oid != "(initial)" {
+                head = oid;
+            }
+        }
+        files = rest;
+    }
+    let mut digest = DefaultHasher::new();
+    files.hash(&mut digest);
+    let stamp = digest.finish().to_string();
+    let mut rows = Value::Null;
+    if s(a, "previousStatus") != stamp {
+        let mut changes = Vec::new();
+        for entry in files.split_terminator('\0') {
+            let (path, state) = if let Some(path) = entry.strip_prefix("? ") {
+                (path, "??")
+            } else if let Some(path) = entry.strip_prefix("! ") {
+                (path, "!!")
+            } else {
+                let fields = match entry.as_bytes().first() {
+                    Some(b'1') => 9,
+                    Some(b'u') => 11,
+                    _ => return Err("Unknown Git status record".into()),
+                };
+                let mut parts = entry.splitn(fields, ' ');
+                let state = parts.nth(1).ok_or("Missing Git status")?.trim_matches('.');
+                let path = parts.nth(fields - 3).ok_or("Missing Git path")?;
+                (path, state)
+            };
+            changes.push(json!([path, state]));
+        }
+        rows = Value::Array(changes);
+    }
+    Ok(Value::Array(vec![
+        branch.into(),
+        rows,
+        head.into(),
+        stamp.into(),
+    ]))
+}
+
+pub fn run(a: &Value) -> Result<Value, String> {
+    let p = s(a, "p");
+    let f = s(a, "file");
+    let rev = s(a, "rev");
+    let g = |args: &[&str]| git(p, args);
+    match s(a, "op") {
+        "branchAction" => branch_action(a),
+        "root" => Ok(json!(g(&["rev-parse", "--show-toplevel"])?.trim_end())),
+        "branches" => {
+            let refs = g(&[
+                "for-each-ref",
+                "--sort=refname",
+                "--format=%(refname)%09%(symref)",
+                "refs/heads",
+                "refs/remotes",
+            ])?;
+            let rows: Vec<_> = refs
+                .lines()
+                .filter_map(|line| {
+                    let (name, sym) = line.split_once('\t')?;
+                    if !sym.is_empty() {
+                        return None;
+                    }
+                    let label = name
+                        .strip_prefix("refs/heads/")
+                        .or_else(|| name.strip_prefix("refs/remotes/"))?;
+                    Some(json!([name, label]))
+                })
+                .collect();
+            Ok(json!(rows))
+        }
+        "authors" => {
+            let mut args = vec!["shortlog", "-sne", "--all"];
+            if g(&["rev-parse", "--verify", "HEAD"]).is_ok() {
+                args.push("HEAD")
+            }
+            let mut seen = std::collections::HashSet::new();
+            let rows: Vec<_> = g(&args)?
+                .lines()
+                .filter_map(|line| {
+                    let (_, name) = line.split_once('\t')?;
+                    let (_, email) = name.rsplit_once('<')?;
+                    let email = email.strip_suffix('>')?;
+                    seen.insert(email.to_owned()).then(|| json!([email, name]))
+                })
+                .collect();
+            Ok(json!(rows))
+        }
+        "log" => {
+            let lines = log_lines(a)?;
+            let mut lanes: Vec<String> = vec![];
+            let mut rows = vec![];
+            for line in &lines {
+                let parts: Vec<_> = line.split('\x1f').collect();
+                if parts.len() < 6 {
+                    continue;
+                }
+                let hash = parts[0];
+                if lanes.len() > 12 {
+                    lanes.truncate(12);
+                }
+                let parents: Vec<_> = parts[1].split_whitespace().collect();
+                let lane = lanes.iter().position(|h| h == hash).unwrap_or_else(|| {
+                    lanes.push(hash.into());
+                    lanes.len() - 1
+                });
+                let before = lanes.clone();
+                lanes.remove(lane);
+                for parent in parents.iter().rev() {
+                    if !lanes.iter().any(|h| h == parent) {
+                        lanes.insert(lane, parent.to_string())
+                    }
+                }
+                let mut edges = vec![];
+                for (i, h) in before.iter().enumerate() {
+                    for (j, t) in lanes.iter().enumerate() {
+                        if (i == lane && parents.contains(&t.as_str())) || h == t {
+                            edges.push([i, j])
+                        }
+                    }
+                }
+                rows.push(json!([
+                    hash,
+                    parents.first(),
+                    parts[2],
+                    parts[3],
+                    parts[4],
+                    parts[5],
+                    lane,
+                    edges
+                ]))
+            }
+            Ok(json!(rows))
+        }
+        "status" => status(a),
+        "files" => {
+            let parent = s(a, "parent");
+            let t = if parent.is_empty() {
+                g(&[
+                    "diff-tree",
+                    "--root",
+                    "--no-commit-id",
+                    "--no-renames",
+                    "--name-status",
+                    "-r",
+                    "-z",
+                    rev,
+                ])?
+            } else {
+                g(&[
+                    "diff",
+                    "--no-renames",
+                    "--name-status",
+                    "-z",
+                    parent,
+                    rev,
+                    "--",
+                ])?
+            };
+            let parts: Vec<_> = t.split_terminator('\0').collect();
+            Ok(json!(
+                parts
+                    .chunks_exact(2)
+                    .map(|x| [x[1], x[0]])
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "diff" => {
+            let left = s(a, "left");
+            let old = snapshot(p, left, f)?;
+            let new;
+            let right = if left == rev {
+                &old
+            } else {
+                new = snapshot(p, rev, f)?;
+                &new
+            };
+            diff(&old, right, a["ignore"] == true, a["fold"] == true)
+        }
+        "markers" => {
+            let t = g(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-U0",
+                "HEAD",
+                "--",
+                f,
+            ])?;
+            Ok(json!(
+                t.lines()
+                    .filter(|l| l.starts_with("@@ "))
+                    .filter_map(|l| l
+                        .split(" +")
+                        .nth(1)?
+                        .split([',', ' '])
+                        .next()?
+                        .parse::<usize>()
+                        .ok())
+                    .collect::<Vec<_>>()
+            ))
+        }
+        _ => Err("Unknown operation".into()),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn changes() {
+        let d = diff("old name\nkeep\n", "new name\nkeep\nadded\n", false, false).unwrap();
+        assert_eq!(d[1], json!([0, 2]));
+        assert_eq!(d[2][1], json!([[0, 0, 3]]));
+        assert_eq!(d[3][0], "new name\nkeep\nadded\n");
+        assert_eq!(d[0][0][0], 3);
+        assert_eq!(d[0][2][0], 1);
+        assert_eq!(diff("  a\n", "a\n", true, false).unwrap()[1], json!([]));
+    }
+
+    #[test]
+    fn folded_lines_and_utf16_offsets() {
+        let text = "line\n".repeat(30);
+        let d = diff(&text, &text, false, true).unwrap();
+        assert_eq!(d[0], json!([[0, 5, 1, 1], [4, 1, 0, 0], [0, 5, 26, 26]]));
+        let d = diff("🦀 old", "🦀 new", false, false).unwrap();
+        assert_eq!(d[2][1], json!([[0, 3, 3]]));
+        assert!(d[3][0].as_str().unwrap().contains("⏎̸"));
+    }
+}

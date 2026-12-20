@@ -1,0 +1,339 @@
+import Cocoa
+
+func displayDateFormatter(withTime: Bool = false) -> DateFormatter {
+  let formatter = DateFormatter()
+  formatter.locale = Locale(identifier: "en_US_POSIX")
+  formatter.dateFormat = withTime ? "dd.MM.yyyy, HH:mm" : "dd.MM.yyyy"
+  return formatter
+}
+
+typealias Dict = [String: Any]
+typealias Row = [Any]
+typealias Rows = [Row]
+typealias C = NSColor
+typealias R = NSRect
+let base = C(0x202226)
+let chrome = C(0x292c31)
+let edge = C(0x393d44)
+let ink = C(0xc4cedb)
+let muted = C(0x929aa6)
+let accent = C(0x77aaff)
+let green = C(0x8acb93)
+let red = C(0xf28b84)
+extension C {
+  convenience init(_ v: Int) {
+    self.init(
+      srgbRed: CGFloat(v >> 16) / 255, green: CGFloat(v >> 8 & 255) / 255,
+      blue: CGFloat(v & 255) / 255, alpha: 1)
+  }
+}
+// Existing windows keep their own sizes. New panes inherit the last size for their role.
+struct PaneZoom {
+  enum Role: String, CaseIterable {
+    case explorer, localChanges, editor, gitLog, gitToolbar, branchMenu, findAction, changedFiles, commitMessage, results, preview, diff, tabs
+  }
+  let role: Role
+  private(set) var size: CGFloat
+  init(_ role: Role) {
+    self.role = role
+    let defaults = UserDefaults.standard
+    let saved =
+      defaults.object(forKey: "zoom." + role.rawValue) as? Int
+      ?? defaults.integer(forKey: "fontSize")
+    size = saved == 0 ? 13 : CGFloat(min(42, max(8, saved)))
+  }
+  mutating func adjust(_ delta: Int) {
+    size = delta == 0 ? 13 : min(42, max(8, size + CGFloat(delta)))
+    UserDefaults.standard.set(Int(size), forKey: "zoom." + role.rawValue)
+  }
+  var labelSize: CGFloat { role == .tabs ? size : max(8, size - 1) }
+  var rowHeight: CGFloat {
+    let height = ceil(size * 1.35)
+    switch role {
+    case .branchMenu: return height + 12
+    case .findAction: return height + 11
+    default: return height + 6
+    }
+  }
+  var headerHeight: CGFloat { rowHeight + 11 }
+}
+func mono(_ n: CGFloat) -> NSFont {
+  NSFont(name: "JetBrainsMono-Regular", size: n)
+    ?? .monospacedSystemFont(ofSize: n, weight: .regular)
+}
+extension String {
+  var url: URL { URL(fileURLWithPath: self) }
+  // Foundation can return /var for a file enumerated under /private/var.
+  var physicalPath: String {
+    guard let resolved = realpath(self, nil) else { return self }
+    defer { free(resolved) }
+    return String(cString: resolved)
+  }
+  var name: String { url.lastPathComponent }
+  var dir: String { url.deletingLastPathComponent().path }
+  var ns: NSString { self as NSString }
+  func rel(_ p: String) -> String { hasPrefix(p + "/") ? String(dropFirst(p.count + 1)) : self }
+}
+extension Array where Element == Any {
+  func str(_ i: Int) -> String { indices.contains(i) ? self[i] as? String ?? "" : "" }
+  func num(_ i: Int) -> Int { indices.contains(i) ? self[i] as? Int ?? 0 : 0 }
+  func rows(_ i: Int) -> Rows { indices.contains(i) ? self[i] as? Rows ?? [] : [] }
+}
+@_silgen_name("editor_call") func bridge(
+  _ ptr: UnsafePointer<CChar>, _ sides: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutablePointer<CChar>
+@_silgen_name("editor_free") func releaseRust(_ ptr: UnsafeMutablePointer<CChar>)
+struct Reply {
+  var value: Any?
+  var error: String = ""
+  var row: Row { value as? Row ?? [] }
+  var rows: Rows { value as? Rows ?? [] }
+}
+@discardableResult func call(_ op: String, _ args: Dict) -> Reply {
+  do {
+    var a = args
+    a["op"] = op
+    let data = try JSONSerialization.data(withJSONObject: a)
+    var sides = [UnsafeMutablePointer<CChar>?](repeating: nil, count: op == "diff" ? 2 : 0)
+    let ptr = String(decoding: data, as: UTF8.self).withCString { input in
+      sides.withUnsafeMutableBufferPointer { bridge(input, $0.isEmpty ? nil : $0.baseAddress) }
+    }
+    defer {
+      releaseRust(ptr)
+      for case let side? in sides { releaseRust(side) }
+    }
+    let r =
+      try JSONSerialization.jsonObject(
+        with: Data(bytesNoCopy: ptr, count: strlen(ptr), deallocator: .none)) as! Dict
+    if sides.count == 2, var row = r["data"] as? Row {
+      for i in sides.indices {
+        if let text = sides[i], var side = row[i + 2] as? Row {
+          side[0] = String(cString: text)
+          row[i + 2] = side
+        }
+      }
+      return Reply(value: row)
+    }
+    return Reply(value: r["data"], error: r["error"] as? String ?? "")
+  } catch { return Reply(error: error.localizedDescription) }
+}
+func work(_ op: String, _ a: Dict, _ then: @escaping (Reply) -> Void) {
+  DispatchQueue.global(qos: .userInitiated).async {
+    let r = call(op, a)
+    DispatchQueue.main.async { then(r) }
+  }
+}
+func copyText(_ s: String) {
+  NSPasteboard.general.clearContents()
+  NSPasteboard.general.setString(s, forType: .string)
+}
+@discardableResult func alert(_ msg: String, _ buttons: [String] = ["OK"]) -> Int {
+  let a = NSAlert()
+  a.messageText = msg
+  for b in buttons { a.addButton(withTitle: b) }
+  return a.runModal().rawValue - 1000
+}
+func choose(_ folders: Bool = true) -> String? {
+  let a = NSOpenPanel()
+  a.canChooseDirectories = folders
+  a.canChooseFiles = !folders
+  return a.runModal() == .OK ? a.url?.path : nil
+}
+func ask(_ label: String, _ seed: String = "") -> String? {
+  let a = NSAlert()
+  a.messageText = label
+  a.addButton(withTitle: "OK")
+  a.addButton(withTitle: "Cancel")
+  let t = NSTextField(string: seed)
+  t.frame = R(x: 0, y: 0, width: 340, height: 25)
+  a.accessoryView = t
+  a.window.initialFirstResponder = t
+  return a.runModal().rawValue == 1000 ? t.stringValue : nil
+}
+extension NSView {
+  func bg(_ c: C) {
+    wantsLayer = true
+    layer?.backgroundColor = c.cgColor
+  }
+  func add(_ views: NSView...) { for v in views { addSubview(v) } }
+  func place(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) {
+    frame = R(x: x, y: y, width: max(0, w), height: max(0, h))
+  }
+}
+class Surface: NSView {
+  var resize: (() -> Void)?
+  override func layout() {
+    super.layout()
+    resize?()
+  }
+}
+class Handle: NSView {
+  var move: ((NSPoint) -> Void)?
+  private var offset: CGFloat = 0
+  override func mouseDown(with event: NSEvent) {
+    offset = convert(event.locationInWindow, from: nil).x - bounds.midX
+  }
+  override func mouseDragged(with event: NSEvent) {
+    var point = event.locationInWindow
+    if bounds.height > bounds.width { point.x -= offset }
+    move?(point)
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    guard bounds.height > bounds.width else { return }
+    muted.withAlphaComponent(0.45).setFill()
+    NSRect(x: floor(bounds.midX), y: 0, width: 1, height: bounds.height).fill()
+  }
+  override func resetCursorRects() {
+    addCursorRect(bounds, cursor: bounds.width > bounds.height ? .resizeUpDown : .resizeLeftRight)
+  }
+}
+class Button: NSButton {
+  var run: () -> Void = {}
+  convenience init(_ text: String, _ fn: @escaping () -> Void) {
+    self.init(frame: .zero)
+    run = fn
+    title = text
+    isBordered = false
+    font = .systemFont(ofSize: 12, weight: .medium)
+    contentTintColor = ink
+    target = self
+    action = #selector(go)
+    focusRingType = .none
+    bg(chrome)
+    layer?.cornerRadius = 5
+  }
+  @objc func go() { run() }
+}
+func label(_ text: String = "", _ color: C = muted) -> NSTextField {
+  let v = NSTextField(labelWithString: text)
+  v.font = .systemFont(ofSize: 12)
+  v.textColor = color
+  v.lineBreakMode = .byTruncatingMiddle
+  return v
+}
+func makeWindow(_ title: String, _ w: CGFloat, _ h: CGFloat) -> NSWindow {
+  let win = NSWindow(
+    contentRect: R(x: 0, y: 0, width: w, height: h),
+    styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+  win.title = title
+  win.backgroundColor = chrome
+  win.isReleasedWhenClosed = false
+  win.center()
+  win.minSize = NSSize(width: 620, height: 380)
+  win.tabbingMode = .disallowed
+  return win
+}
+class List: NSScrollView, NSTableViewDataSource, NSTableViewDelegate {
+  let table = NSTableView()
+  private(set) var zoom: PaneZoom
+  var items = Rows() { didSet { table.reloadData() } }
+  var render: ((Int, Row) -> NSView)?
+  var select: ((Int) -> Void)?
+  var open: ((Int) -> Void)?
+  var context: ((Int) -> NSMenu?)?
+  var index: Int { table.selectedRow }
+  var item: Row { items.indices.contains(index) ? items[index] : [] }
+  func pick(_ i: Int) {
+    guard items.indices.contains(i) else { return }
+    table.selectRowIndexes(IndexSet(integer: i), byExtendingSelection: false)
+    table.scrollRowToVisible(i)
+  }
+  init(_ role: PaneZoom.Role, _ color: C = chrome) {
+    zoom = PaneZoom(role)
+    super.init(frame: .zero)
+    let col = NSTableColumn(identifier: .init("main"))
+    col.resizingMask = .autoresizingMask
+    table.addTableColumn(col)
+    table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+    table.headerView = nil
+    table.rowHeight = zoom.rowHeight
+    table.intercellSpacing = .zero
+    table.backgroundColor = color
+    table.dataSource = self
+    table.delegate = self
+    table.target = self
+    table.doubleAction = #selector(onOpen)
+    table.focusRingType = .none
+    documentView = table
+    hasVerticalScroller = true
+    autohidesScrollers = true
+    backgroundColor = color
+  }
+  required init?(coder: NSCoder) { fatalError() }
+  @objc func onOpen() { if index >= 0 { open?(index) } }
+  func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+  func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView?
+  {
+    let cell = render?(row, items[row]) ?? label("   " + items[row].str(0), ink)
+    if let field = cell as? NSTextField { field.font = .systemFont(ofSize: zoom.labelSize) }
+    return cell
+  }
+  func updateZoom(_ delta: Int) {
+    zoom.adjust(delta)
+    let selected = index
+    let callback = select
+    select = nil
+    defer { select = callback }
+    let first = table.row(at: contentView.bounds.origin)
+    let visible = table.rows(in: contentView.bounds)
+    table.rowHeight = zoom.rowHeight
+    table.reloadData()
+    if items.indices.contains(selected) {
+      table.selectRowIndexes(IndexSet(integer: selected), byExtendingSelection: false)
+    }
+    if first >= 0 { contentView.scroll(to: NSPoint(x: 0, y: table.rect(ofRow: first).minY)) }
+    if selected >= 0 && NSLocationInRange(selected, visible) { table.scrollRowToVisible(selected) }
+  }
+  func tableViewSelectionDidChange(_ notification: Notification) {
+    if index >= 0 { select?(index) }
+  }
+  override func menu(for event: NSEvent) -> NSMenu? {
+    let i = table.row(at: table.convert(event.locationInWindow, from: nil))
+    return context?(i)
+  }
+}
+class Action: NSMenuItem {
+  var fn: () -> Void = {}
+  convenience init(_ name: String, _ f: @escaping () -> Void) {
+    self.init(title: name, action: #selector(go), keyEquivalent: "")
+    target = self
+    fn = f
+  }
+  @objc func go() { fn() }
+}
+func makeActionMenu(_ buttons: [(String, () -> Void)]) -> NSMenu {
+  let m = NSMenu()
+  for (s, f) in buttons { m.addItem(Action(s, f)) }
+  return m
+}
+func zoomCommand(_ key: String, _ code: UInt16) -> Int? {
+  switch key {
+  case "@+", "$@+", "@=", "$@=": return 1
+  case "@-", "$@-", "@−", "@_": return -1
+  case "@0": return 0
+  default: break
+  }
+  guard key.hasPrefix("@") || key.hasPrefix("$@") else { return nil }
+  switch code {
+  case 24, 69: return 1
+  case 27, 78: return -1
+  default: return nil
+  }
+}
+func key(_ event: NSEvent) -> String {
+  let flags = event.modifierFlags
+  let special: [UInt16: String] = [
+    53: "esc", 98: "f7", 126: "up", 125: "down", 123: "left", 124: "right", 36: "enter", 48: "tab",
+    116: "pgup", 121: "pgdown", 115: "home", 119: "end",
+  ]
+  return (flags.contains(.control) ? "^" : "") + (flags.contains(.option) ? "~" : "")
+    + (flags.contains(.shift) ? "$" : "") + (flags.contains(.command) ? "@" : "")
+    + (special[event.keyCode] ?? event.charactersIgnoringModifiers?.lowercased() ?? "")
+}
+let fm = FileManager.default
+func stamp(_ p: String) -> String {
+  guard let a = try? fm.attributesOfItem(atPath: p) else { return "" }
+  return
+    "\((a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)-\(a[.size] ?? 0)-\(a[.systemFileNumber] ?? 0)"
+}
+func size(_ p: String) -> Int { (try? fm.attributesOfItem(atPath: p)[.size] as? Int) ?? 0 }
